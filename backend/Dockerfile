@@ -10,7 +10,7 @@ WORKDIR /app
 # Install minimal OS dependencies for PDF parsing, DOCX/lxml, and OCR fallback
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
-    gcc \
+    build-essential \
     libxml2-dev \
     libxslt1-dev \
     tesseract-ocr \
