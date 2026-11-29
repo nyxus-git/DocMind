@@ -56,6 +56,7 @@ class SendMessageRequest(BaseModel):
     space_id: Optional[uuid.UUID] = None
     response_mode: str = "source_only"
     focus_mode: Optional[str] = "general"
+    response_language: Optional[str] = "auto"
     idempotency_key: Optional[str] = None
 
 

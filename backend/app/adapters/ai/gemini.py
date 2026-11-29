@@ -124,9 +124,16 @@ class GeminiLLM(LLMProvider):
         Falls back to yielding the full mock response in one chunk when no API key.
         """
         if not self.api_key:
-            # Offline / test: yield mock response as single chunk
-            mock = self._mock_generate(prompt, None)
-            yield mock.text
+            # Offline / test: yield grounded mock answer word-by-word when evidence is present
+            mock = self._mock_generate(prompt, {"type": "object"})
+            answer = (mock.parsed_json or {}).get("answer") if mock.parsed_json else mock.text
+            text_out = answer or mock.text
+            words = text_out.split(" ")
+            for i in range(0, len(words), 4):
+                chunk = " ".join(words[i:i + 4])
+                if i + 4 < len(words):
+                    chunk += " "
+                yield chunk
             return
 
         candidate_models: List[str] = []

@@ -64,6 +64,13 @@ const PATHS = {
     'M9.09 9a3 3 0 015.83 1c0 2-3 3-3 3',
     'M12 17h.01',
   ],
+  mic: [
+    'M12 2a3 3 0 00-3 3v7a3 3 0 006 0V5a3 3 0 00-3-3z',
+    'M19 10v2a7 7 0 01-14 0v-2',
+    'M12 19v3',
+    'M8 22h8',
+  ],
+  stop: ['M6 6h12v12H6z'],
 } as const;
 
 export type IconName = keyof typeof PATHS;

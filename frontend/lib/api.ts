@@ -1056,12 +1056,17 @@ export class ApiClient {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
   }
 
+  static async deleteConversation(conversationId: string): Promise<void> {
+    await this.request<void>(`/conversations/${conversationId}`, { method: 'DELETE' });
+  }
+
   static async sendMessage(
     conversation_id: string,
     content: string,
     document_ids?: string[],
     space_id?: string,
     focus_mode: string = 'general',
+    response_language: string = 'auto',
   ) {
     let targetConvId = conversation_id;
     if (!this.isUUID(targetConvId)) {
@@ -1079,17 +1084,13 @@ export class ApiClient {
       created_at: string;
     }>(`/conversations/${targetConvId}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ content, document_ids, ...(space_id ? { space_id } : {}), focus_mode }),
+      body: JSON.stringify({ content, document_ids, ...(space_id ? { space_id } : {}), focus_mode, response_language }),
     });
   }
 
   /**
    * Streaming chat via Server-Sent Events.
-   * Returns the resolved conversation ID and an async generator of SSE events.
-   * Event shapes:
-   *   { type: 'token', text: string }
-   *   { type: 'meta', message_id: string, citations: CitationDTO[], insufficient_evidence: boolean, suggested_followups: string[] }
-   *   { type: 'error', message: string }
+   * Uses the same auth token, X-Workspace-ID header, and 401 token refresh flow as ApiClient.request().
    */
   static async streamMessage(
     conversation_id: string,
@@ -1098,6 +1099,7 @@ export class ApiClient {
     space_id?: string,
     focus_mode: string = 'general',
     signal?: AbortSignal,
+    response_language: string = 'auto',
   ): Promise<{ convId: string; stream: AsyncGenerator<{ type: string; [key: string]: unknown }> }> {
     let convId = conversation_id;
     if (!this.isUUID(convId)) {
@@ -1108,21 +1110,42 @@ export class ApiClient {
     }
 
     const url = `${getApiBase()}/conversations/${convId}/messages/stream`;
-    const token = typeof window !== 'undefined' ? (document.cookie.match(/(?:^|;\s*)access_token=([^;]*)/) ?? [])[1] : undefined;
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${decodeURIComponent(token)}`;
-
-    const response = await fetch(url, {
-      method: 'POST',
-      headers,
-      credentials: 'include',
-      signal,
-      body: JSON.stringify({ content, document_ids, ...(space_id ? { space_id } : {}), focus_mode }),
+    const bodyJson = JSON.stringify({
+      content,
+      document_ids,
+      ...(space_id ? { space_id } : {}),
+      focus_mode,
+      response_language,
     });
 
+    const doFetch = async (): Promise<Response> => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const token = this.getToken();
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+      const wsId = this.getActiveWorkspaceId();
+      if (wsId) headers['X-Workspace-ID'] = wsId;
+
+      return fetch(url, {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        signal,
+        body: bodyJson,
+      });
+    };
+
+    let response = await doFetch();
+    if (response.status === 401) {
+      const refreshed = await this.tryRefreshToken();
+      if (refreshed) {
+        response = await doFetch();
+      }
+    }
+
     if (!response.ok || !response.body) {
-      const text = await response.text().catch(() => 'Unknown error');
-      throw new ApiError(`Stream request failed: ${text}`, response.status);
+      const errorData = (await response.json().catch(() => ({}))) as { code?: unknown };
+      const code = typeof errorData.code === 'string' ? errorData.code : undefined;
+      throw new ApiError(describeApiError(errorData, response.status), response.status, code);
     }
 
     async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerator<{ type: string; [key: string]: unknown }> {

@@ -59,11 +59,29 @@ export function ChatView() {
   const [sending, setSending] = useState(false);
   const [loadingConv, setLoadingConv] = useState(false);
   const [focusMode, setFocusMode] = useState<'general' | 'compliance' | 'executive' | 'technical'>('general');
+  const [responseLanguage, setResponseLanguage] = useState<string>('auto');
+  const [historySearch, setHistorySearch] = useState('');
+  const [deletingConvId, setDeletingConvId] = useState<string | null>(null);
+  const [listening, setListening] = useState(false);
+  const [speechSupported, setSpeechSupported] = useState(false);
   const [savingInsightId, setSavingInsightId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const idCounter = useRef(0);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
+      setSpeechSupported(Boolean(w.SpeechRecognition || w.webkitSpeechRecognition));
+    }
+    return () => {
+      abortRef.current?.abort();
+      recognitionRef.current?.stop();
+    };
+  }, []);
 
   const ready = documents.filter(d => d.status === 'READY');
   const limitReached = !!usage && usage.questions_used >= usage.questions_limit;
@@ -122,10 +140,90 @@ export function ChatView() {
   }, [input]);
 
   const newChat = () => {
+    abortRef.current?.abort();
     setConvId(null);
     setMessages([]);
     setInput('');
     inputRef.current?.focus();
+  };
+
+  const stopStreaming = () => {
+    abortRef.current?.abort();
+  };
+
+  const deleteConv = async (e: React.MouseEvent, id: string) => {
+    e.stopPropagation();
+    if (deletingConvId) return;
+    setDeletingConvId(id);
+    try {
+      await ApiClient.deleteConversation(id);
+      if (convId === id) {
+        setConvId(null);
+        setMessages([]);
+      }
+      await refreshConversations();
+      toast('Conversation deleted.', 'success');
+    } catch (err) {
+      if (!handleApiError(err)) toast('Could not delete conversation.', 'error');
+    } finally {
+      setDeletingConvId(null);
+    }
+  };
+
+  const toggleVoiceInput = () => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      setListening(false);
+      return;
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const SpeechRec = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      toast('Voice input is not supported in this browser.', 'error');
+      return;
+    }
+    const rec = new SpeechRec();
+    rec.lang = responseLanguage === 'Hindi' ? 'hi-IN' : responseLanguage === 'Marathi' ? 'mr-IN' : responseLanguage === 'Tamil' ? 'ta-IN' : 'en-US';
+    rec.interimResults = false;
+    rec.continuous = false;
+    rec.onresult = ev => {
+      const transcript = ev.results?.[0]?.[0]?.transcript ?? '';
+      if (transcript) {
+        setInput(prev => (prev ? `${prev.trim()} ${transcript}` : transcript));
+      }
+    };
+    rec.onerror = () => {
+      setListening(false);
+      toast('Could not capture voice input.', 'error');
+    };
+    rec.onend = () => {
+      setListening(false);
+      recognitionRef.current = null;
+    };
+    recognitionRef.current = rec;
+    setListening(true);
+    rec.start();
   };
 
   const send = async (text?: string) => {
@@ -151,6 +249,7 @@ export function ChatView() {
     ]);
 
     const abortController = new AbortController();
+    abortRef.current = abortController;
 
     try {
       let id = convId;
@@ -162,6 +261,7 @@ export function ChatView() {
         undefined,
         focusMode,
         abortController.signal,
+        responseLanguage,
       );
 
       if (!id) {
@@ -212,6 +312,15 @@ export function ChatView() {
         }
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        // User stopped generation — preserve partial streamed text cleanly
+        setMessages(prev =>
+          prev
+            .map(m => (m.id === streamTempId ? { ...m, streaming: false, status: 'completed' } : m))
+            .filter(m => !(m.id === streamTempId && !m.content.trim())),
+        );
+        return;
+      }
       if (handleApiError(err)) {
         setMessages(prev => prev.filter(m => m.id !== streamTempId));
         return;
@@ -228,6 +337,7 @@ export function ChatView() {
         ),
       );
     } finally {
+      abortRef.current = null;
       setSending(false);
     }
   };
@@ -298,22 +408,47 @@ export function ChatView() {
         <Button variant="secondary" onClick={newChat} className="w-full justify-start">
           <Icon name="plus" /> New conversation
         </Button>
-        <p className="mb-1.5 mt-5 px-1 text-[13px] font-medium text-muted">History</p>
+        {conversations.length > 0 && (
+          <div className="relative mt-3">
+            <Icon name="search" className="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-faint" />
+            <input
+              type="search"
+              value={historySearch}
+              onChange={e => setHistorySearch(e.target.value)}
+              placeholder="Filter history…"
+              aria-label="Filter conversation history"
+              className="h-8 w-full rounded-lg border border-line bg-bg pl-8 pr-2.5 text-xs placeholder:text-faint focus:border-fg focus:outline-none"
+            />
+          </div>
+        )}
+        <p className="mb-1.5 mt-4 px-1 text-[13px] font-medium text-muted">History</p>
         <ul className="scroll-thin -mx-1 flex-1 space-y-0.5 overflow-y-auto px-1">
           {conversations.length === 0 && <li className="px-2 py-2 text-sm text-faint">Your conversations will appear here.</li>}
-          {conversations.map(c => (
-            <li key={c.id}>
-              <button
-                type="button"
-                onClick={() => openConversation(c.id)}
-                aria-current={c.id === convId ? 'true' : undefined}
-                className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${c.id === convId ? 'bg-surface-2' : 'hover:bg-surface-2/70'}`}
-              >
-                <span className="block truncate text-sm font-medium">{c.title || 'Untitled conversation'}</span>
-                <span className="block text-xs text-faint">{timeAgo(c.updated_at || c.created_at)}</span>
-              </button>
-            </li>
-          ))}
+          {conversations
+            .filter(c => !historySearch.trim() || (c.title || 'Untitled conversation').toLowerCase().includes(historySearch.trim().toLowerCase()))
+            .map(c => (
+              <li key={c.id} className="group relative flex items-center">
+                <button
+                  type="button"
+                  onClick={() => openConversation(c.id)}
+                  aria-current={c.id === convId ? 'true' : undefined}
+                  className={`w-full rounded-lg px-2.5 py-2 pr-8 text-left transition-colors ${c.id === convId ? 'bg-surface-2' : 'hover:bg-surface-2/70'}`}
+                >
+                  <span className="block truncate text-sm font-medium">{c.title || 'Untitled conversation'}</span>
+                  <span className="block text-xs text-faint">{timeAgo(c.updated_at || c.created_at)}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={e => void deleteConv(e, c.id)}
+                  disabled={deletingConvId === c.id}
+                  aria-label={`Delete conversation ${c.title || 'Untitled'}`}
+                  title="Delete conversation"
+                  className="absolute right-1.5 inline-flex size-6 items-center justify-center rounded-md text-faint opacity-0 transition-opacity hover:bg-danger-soft hover:text-danger group-hover:opacity-100 focus:opacity-100 disabled:opacity-40"
+                >
+                  <Icon name="trash" className="size-3.5" />
+                </button>
+              </li>
+            ))}
         </ul>
       </aside>
 
@@ -358,6 +493,21 @@ export function ChatView() {
               <option value="compliance">🛡️ Compliance</option>
               <option value="executive">⚡ Executive</option>
               <option value="technical">🔍 Technical</option>
+            </select>
+            <select
+              value={responseLanguage}
+              onChange={e => setResponseLanguage(e.target.value)}
+              className="h-7 rounded-md border border-line bg-surface-2 px-2 text-xs font-medium text-fg focus:outline-none"
+              aria-label="Response Language"
+              title="AI Response Language"
+            >
+              <option value="auto">🌐 Auto</option>
+              <option value="English">English</option>
+              <option value="Hindi">हिन्दी (Hindi)</option>
+              <option value="Marathi">मराठी (Marathi)</option>
+              <option value="Tamil">தமிழ் (Tamil)</option>
+              <option value="Spanish">Español</option>
+              <option value="French">Français</option>
             </select>
             <button
               type="button"
@@ -566,13 +716,41 @@ export function ChatView() {
                     void send();
                   }
                 }}
-                placeholder={ready.length ? 'Ask a question about your documents' : 'Upload a document first'}
+                placeholder={listening ? 'Listening… speak your question' : ready.length ? 'Ask a question about your documents' : 'Upload a document first'}
                 disabled={ready.length === 0}
                 className="max-h-40 min-h-[2.75rem] flex-1 resize-none rounded-xl border border-line-strong bg-bg px-4 py-2.5 text-[15px] leading-6 placeholder:text-faint focus:border-fg focus:outline-none focus:ring-2 focus:ring-fg/15 disabled:opacity-60"
               />
-              <Button type="submit" size="md" className="h-11 w-11 shrink-0 px-0" disabled={!input.trim() || sending || ready.length === 0} aria-label="Send question">
-                {sending ? <Spinner /> : <Icon name="send" className="size-[18px]" />}
-              </Button>
+              {speechSupported && !sending && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="md"
+                  onClick={toggleVoiceInput}
+                  disabled={ready.length === 0}
+                  aria-label={listening ? 'Stop voice input' : 'Speak question'}
+                  title={listening ? 'Stop listening' : 'Voice search'}
+                  className={`h-11 w-11 shrink-0 px-0 ${listening ? 'border-danger text-danger animate-pulse' : ''}`}
+                >
+                  <Icon name="mic" className="size-[18px]" />
+                </Button>
+              )}
+              {sending ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="md"
+                  onClick={stopStreaming}
+                  aria-label="Stop generating"
+                  title="Stop generating"
+                  className="h-11 w-11 shrink-0 border-danger/40 px-0 text-danger hover:bg-danger-soft"
+                >
+                  <Icon name="stop" className="size-4" />
+                </Button>
+              ) : (
+                <Button type="submit" size="md" className="h-11 w-11 shrink-0 px-0" disabled={!input.trim() || ready.length === 0} aria-label="Send question">
+                  <Icon name="send" className="size-[18px]" />
+                </Button>
+              )}
             </form>
           </div>
           )}

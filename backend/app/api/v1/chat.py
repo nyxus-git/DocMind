@@ -198,6 +198,7 @@ async def send_message(
         allowed_space_ids=allowed_spaces,
         space_id=req.space_id,
         focus_mode=req.focus_mode,
+        response_language=req.response_language,
     )
 
 
@@ -235,6 +236,7 @@ async def stream_message(
             allowed_space_ids=allowed_spaces,
             space_id=req.space_id,
             focus_mode=req.focus_mode,
+            response_language=req.response_language,
         ):
             yield chunk
 

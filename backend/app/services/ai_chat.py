@@ -1,9 +1,43 @@
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger("docmind.services.ai_chat")
+
+
+def _language_instruction(response_language: Optional[str]) -> str:
+    lang = (response_language or "auto").strip()
+    if not lang or lang.lower() == "auto":
+        return (
+            "\n7. LANGUAGE: Detect the language of the User Question and respond naturally in that exact same language "
+            "(e.g., if asked in Hindi, Marathi, Tamil, or Spanish, reply in that language) while keeping exact [S1] citation tags."
+        )
+    return (
+        f"\n7. LANGUAGE: Write your entire response in {lang}, translating facts accurately from the evidence "
+        "while keeping exact [S1] citation tags."
+    )
+
+
+def _build_followup_suggestions(question: str, docs: List[Any]) -> List[str]:
+    q_lower = question.lower()
+    if "summar" in q_lower or "overview" in q_lower:
+        return [
+            "What are the key risks, deadlines, or obligations mentioned?",
+            "List any specific numbers, limits, or metrics from these documents.",
+        ]
+    if len(docs) > 1:
+        return [
+            "Compare how different documents cover this topic.",
+            "Are there any exceptions or conditions attached to this?",
+        ]
+    return [
+        "Can you summarize the main takeaways from this section?",
+        "Are there any exceptions, deadlines, or action items mentioned?",
+    ]
 from app.adapters.ai.base import EmbeddingProvider, LLMProvider
 from app.adapters.ai.gemini import get_embedding_provider, get_llm_provider
 from app.core.config import settings
@@ -57,6 +91,7 @@ class ChatService:
         allowed_space_ids: Optional[Set[uuid.UUID]] = None,
         space_id: Optional[uuid.UUID] = None,
         focus_mode: Optional[str] = "general",
+        response_language: Optional[str] = "auto",
     ) -> SendMessageResponse:
         # 1. Check AI kill-switch and dynamic tier question quota (FR-041, FR-044)
         await self.quota_service.check_question_quota(workspace_id, user_id)
@@ -230,6 +265,7 @@ class ChatService:
                 "algorithms, SLAs, and throughput limits."
             )
 
+        lang_instruction = _language_instruction(response_language)
         system_policy = (
             "You are DocMind, an enterprise document intelligence and research assistant. "
             "You must answer user questions accurately, thoroughly, and strictly using ONLY the verified evidence passages provided inside <evidence> tags.\n"
@@ -239,7 +275,7 @@ class ChatService:
             "3. If the user asks how many questions, sections, or items are in the document, thoroughly examine the evidence to provide the exact count, breakdown, or list (e.g., 'The document contains 31 interview questions across 3 sections').\n"
             "4. Format your answer with clear markdown: bold section titles, clean bullet points, and inline source citation badges.\n"
             "5. If the evidence does not contain enough information to answer the question, set 'insufficient_evidence': true and state what could not be found.\n"
-            f"6. NEVER invent or hallucinate citations or source labels not listed in the evidence bundle.{focus_instruction}"
+            f"6. NEVER invent or hallucinate citations or source labels not listed in the evidence bundle.{lang_instruction}{focus_instruction}"
         )
 
         user_prompt = (
@@ -367,6 +403,7 @@ class ChatService:
         allowed_space_ids: Optional[Set[uuid.UUID]] = None,
         space_id: Optional[uuid.UUID] = None,
         focus_mode: Optional[str] = "general",
+        response_language: Optional[str] = "auto",
     ) -> AsyncIterator[str]:
         """
         Streaming version of send_message.
@@ -383,7 +420,8 @@ class ChatService:
         try:
             await self.quota_service.check_question_quota(workspace_id, user_id)
         except Exception as exc:
-            yield await _sse({"type": "error", "message": str(exc)})
+            err_detail = getattr(exc, "detail", None) or str(exc) or "Quota check failed."
+            yield await _sse({"type": "error", "message": err_detail})
             return
 
         conv = await self.conv_repo.get_by_id(workspace_id, conversation_id)
@@ -514,6 +552,7 @@ class ChatService:
         elif focus_mode == "technical":
             focus_instruction = "\n7. FOCUS MODE (TECHNICAL DEEP-DIVE): Focus on technical specifications, architecture, system parameters, algorithms, SLAs, and throughput limits."
 
+        lang_instruction = _language_instruction(response_language)
         system_policy = (
             "You are DocMind, an enterprise document intelligence and research assistant. "
             "Answer accurately and strictly using ONLY the verified evidence passages inside <evidence> tags. "
@@ -523,7 +562,7 @@ class ChatService:
             "3. Format your answer with clear markdown: bold section titles, clean bullet points.\n"
             "4. Do NOT output JSON — write a plain markdown narrative answer directly.\n"
             "5. If evidence is insufficient, say so clearly.\n"
-            f"6. NEVER invent or hallucinate citations not in the evidence bundle.{focus_instruction}"
+            f"6. NEVER invent or hallucinate citations not in the evidence bundle.{lang_instruction}{focus_instruction}"
         )
         user_prompt = (
             f"{history_block}"
@@ -558,15 +597,13 @@ class ChatService:
             return match.group(0) if tag in valid_source_labels else ""
         answer_text = re.sub(r"\[(S\d+)\]", strip_invalid_tags, full_text).strip()
 
-        # Build citations from the streamed answer
-        cited_labels = set(re.findall(r"\[S\d+\]", answer_text))
+        # Build citations from the streamed answer in numerical order ([S1], [S2], ...)
+        raw_labels = set(re.findall(r"\[(S\d+)\]", answer_text))
+        cited_labels = sorted(raw_labels, key=lambda lbl: int(lbl[1:]))
         validated_citations = []
         citations_to_persist = []
-        seen = set()
-        for label_raw in cited_labels:
-            source_id = label_raw.strip("[]")
-            if source_id in source_label_map and source_id not in seen:
-                seen.add(source_id)
+        for source_id in cited_labels:
+            if source_id in source_label_map:
                 chunk, doc = source_label_map[source_id]
                 validated_citations.append({
                     "citation_id": str(uuid.uuid4()),
@@ -591,6 +628,19 @@ class ChatService:
                     "excerpt": chunk.content[:280],
                 })
 
+        lower_ans = answer_text.lower()
+        is_insufficient = (
+            not answer_text
+            or "could not find enough information" in lower_ans
+            or "does not contain enough information" in lower_ans
+            or "insufficient evidence" in lower_ans
+        )
+        followups = (
+            ["Try selecting more documents or broadening your question."]
+            if is_insufficient
+            else _build_followup_suggestions(content, ready_docs)
+        )
+
         # Persist assistant message
         asst_msg = await self.conv_repo.create_message(
             conversation_id=conversation_id,
@@ -598,6 +648,7 @@ class ChatService:
             content=answer_text,
             model=settings.LLM_MODEL,
             latency_ms=latency_ms,
+            insufficient_evidence=is_insufficient,
         )
         if citations_to_persist:
             await self.conv_repo.add_citations(asst_msg.id, citations_to_persist)
@@ -616,8 +667,8 @@ class ChatService:
             "type": "meta",
             "message_id": str(asst_msg.id),
             "citations": validated_citations,
-            "insufficient_evidence": False,
-            "suggested_followups": [],
+            "insufficient_evidence": is_insufficient,
+            "suggested_followups": followups,
         })
 
     async def search_content(
