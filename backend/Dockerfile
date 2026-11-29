@@ -7,9 +7,12 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install minimal OS dependencies for PDF parsing and OCR fallback
+# Install minimal OS dependencies for PDF parsing, DOCX/lxml, and OCR fallback
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    gcc \
+    libxml2-dev \
+    libxslt1-dev \
     tesseract-ocr \
     libpq5 \
     && rm -rf /var/lib/apt/lists/*
