@@ -30,8 +30,9 @@ import { FileTypeIcon, Meter, Panel, StatusBadge } from '../workspace/parts';
 import { UploadModal } from '../workspace/UploadModal';
 import { WorkspaceContextValue, WorkspaceProvider } from '../workspace/WorkspaceContext';
 import { LibraryView } from '../workspace/views/LibraryView';
+import { CompanyAnalyticsPanel } from './CompanyAnalyticsPanel';
 
-type CompanyTab = 'overview' | 'ask' | 'documents' | 'employees' | 'spaces' | 'policy' | 'gaps' | 'governance';
+type CompanyTab = 'overview' | 'analytics' | 'ask' | 'documents' | 'employees' | 'spaces' | 'policy' | 'gaps' | 'governance';
 
 function companyMonogram(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
@@ -568,6 +569,7 @@ export function CompanyConsoleInner({
   const tabs: { id: CompanyTab; label: string; icon: IconName; badge?: number }[] = isAdmin
     ? [
         { id: 'overview', label: 'Dashboard', icon: 'grid' },
+        { id: 'analytics', label: 'Analytics', icon: 'table' },
         { id: 'ask', label: 'Ask AI', icon: 'chat' },
         { id: 'documents', label: 'Documents', icon: 'file', badge: documents.length || undefined },
         { id: 'employees', label: 'Employees', icon: 'users', badge: pendingJoinReqs.length || undefined },
@@ -761,7 +763,9 @@ export function CompanyConsoleInner({
                 <h1 className="truncate text-sm font-semibold capitalize text-fg">
                   {tab === 'overview'
                     ? 'Admin Dashboard'
-                    : tab === 'spaces'
+                    : tab === 'analytics'
+                      ? 'Workspace Analytics'
+                      : tab === 'spaces'
                       ? 'Departments & Spaces'
                       : tab === 'gaps'
                         ? 'Knowledge Gaps'
@@ -815,6 +819,10 @@ export function CompanyConsoleInner({
               </div>
             ) : (
               <>
+                {tab === 'analytics' && (
+                  <CompanyAnalyticsPanel onOpenGaps={() => setTab('gaps')} />
+                )}
+
                 {tab === 'overview' && overview && (() => {
                   const needsOnboarding = overview.total_documents === 0 || overview.member_count <= 1;
                   const guideVisible = needsOnboarding || showGuide;

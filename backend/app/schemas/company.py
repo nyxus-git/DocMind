@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 from pydantic import BaseModel, EmailStr, Field
 
 
@@ -173,4 +173,51 @@ class EmployeePortalInfoDTO(BaseModel):
     pending_company_name: Optional[str] = None
     pending_company_slug: Optional[str] = None
     logo_url: Optional[str] = None
+
+
+class DailyActivityPointDTO(BaseModel):
+    date: str
+    questions: int = 0
+    documents: int = 0
+    cost_usd: float = 0.0
+
+
+class TopQuestionDTO(BaseModel):
+    question: str
+    count: int
+    last_asked_at: Optional[datetime] = None
+
+
+class SpaceBreakdownDTO(BaseModel):
+    space_name: str
+    document_count: int
+    storage_bytes: int
+
+
+class ActiveUserDTO(BaseModel):
+    email: str
+    questions_count: int
+
+
+class AIQualityDTO(BaseModel):
+    helpful_count: int = 0
+    needs_info_count: int = 0
+    total_feedback: int = 0
+    helpful_rate_pct: Optional[float] = None
+    avg_latency_ms: int = 0
+    insufficient_evidence_count: int = 0
+
+
+class CompanyAnalyticsDTO(BaseModel):
+    days: int = 14
+    total_questions_period: int = 0
+    total_documents_period: int = 0
+    total_cost_usd_period: float = 0.0
+    daily_activity: List[DailyActivityPointDTO] = Field(default_factory=list)
+    ai_quality: AIQualityDTO = Field(default_factory=AIQualityDTO)
+    top_questions: List[TopQuestionDTO] = Field(default_factory=list)
+    space_breakdown: List[SpaceBreakdownDTO] = Field(default_factory=list)
+    top_active_users: List[ActiveUserDTO] = Field(default_factory=list)
+    document_status_breakdown: Dict[str, int] = Field(default_factory=dict)
+
 

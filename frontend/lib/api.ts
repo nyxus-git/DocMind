@@ -196,6 +196,52 @@ export interface CompanyOverviewDTO {
   logo_url?: string | null;
 }
 
+export interface DailyActivityPointDTO {
+  date: string;
+  questions: number;
+  documents: number;
+  cost_usd: number;
+}
+
+export interface TopQuestionDTO {
+  question: string;
+  count: number;
+  last_asked_at?: string;
+}
+
+export interface SpaceBreakdownDTO {
+  space_name: string;
+  document_count: number;
+  storage_bytes: number;
+}
+
+export interface ActiveUserDTO {
+  email: string;
+  questions_count: number;
+}
+
+export interface AIQualityDTO {
+  helpful_count: number;
+  needs_info_count: number;
+  total_feedback: number;
+  helpful_rate_pct?: number | null;
+  avg_latency_ms: number;
+  insufficient_evidence_count: number;
+}
+
+export interface CompanyAnalyticsDTO {
+  days: number;
+  total_questions_period: number;
+  total_documents_period: number;
+  total_cost_usd_period: number;
+  daily_activity: DailyActivityPointDTO[];
+  ai_quality: AIQualityDTO;
+  top_questions: TopQuestionDTO[];
+  space_breakdown: SpaceBreakdownDTO[];
+  top_active_users: ActiveUserDTO[];
+  document_status_breakdown: Record<string, number>;
+}
+
 export interface EmployeePortalInfoDTO {
   workspace_id?: string;
   company_name: string;
@@ -1403,6 +1449,10 @@ export class ApiClient {
 
   static async getCompanyOverview(): Promise<CompanyOverviewDTO> {
     return this.request<CompanyOverviewDTO>('/company/overview');
+  }
+
+  static async getCompanyAnalytics(days: number = 14): Promise<CompanyAnalyticsDTO> {
+    return this.request<CompanyAnalyticsDTO>(`/company/analytics?days=${days}`);
   }
 
   static async getCompanySettings(): Promise<CompanySettingsDTO> {

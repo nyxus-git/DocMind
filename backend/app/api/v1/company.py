@@ -1,5 +1,6 @@
 import re
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, Query, Response, status
 from sqlalchemy import case, func, select
@@ -12,9 +13,12 @@ from app.core.exceptions import DocMindException, EntityNotFoundException
 from app.core.security import generate_secure_token, hash_password, hash_token
 from app.db.session import get_db
 from app.models.entities import (
+    Conversation,
     Document,
     KnowledgeSpace,
+    Message,
     MessageFeedback,
+    UsageEvent,
     User,
     WorkspaceJoinRequest,
     utc_now,
@@ -34,13 +38,17 @@ from app.repositories.usage import UsageRepository
 from app.repositories.user import UserRepository
 from app.repositories.workspace import WorkspaceRepository
 from app.schemas.company import (
+    ActiveUserDTO,
+    AIQualityDTO,
     BulkInviteRequest,
     BulkInviteResponse,
     BulkInviteResultItem,
+    CompanyAnalyticsDTO,
     CompanyJoinRequestDTO,
     CompanyOverviewDTO,
     CompanySettingsDTO,
     CreateSpaceRequest,
+    DailyActivityPointDTO,
     DecideJoinRequestRequest,
     EmployeePortalInfoDTO,
     KnowledgeGapDTO,
@@ -50,6 +58,8 @@ from app.schemas.company import (
     ProvisionEmployeesRequest,
     ProvisionEmployeesResponse,
     ResolveKnowledgeGapRequest,
+    SpaceBreakdownDTO,
+    TopQuestionDTO,
     UpdateCompanySettingsRequest,
     UpdateSpaceRequest,
 )
@@ -240,6 +250,194 @@ async def get_company_overview(
         spaces_count=spaces_count,
         recent_gaps=[KnowledgeGapDTO(**g) for g in gaps_raw],
         logo_url=ws.logo_url,
+    )
+
+
+@router.get("/analytics", response_model=CompanyAnalyticsDTO)
+async def get_company_analytics(
+    days: int = Query(14, ge=7, le=90),
+    ctx: WorkspaceContext = Depends(require_company_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Detailed company analytics: daily activity, AI quality, top questions, spaces, and active members."""
+    ws = ctx.workspace
+    now = datetime.now(timezone.utc)
+    start_day = (now - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    # Pre-populate daily buckets so days with 0 activity still appear in charts
+    buckets: Dict[str, DailyActivityPointDTO] = {}
+    for offset in range(days):
+        day_str = (start_day + timedelta(days=offset)).strftime("%Y-%m-%d")
+        buckets[day_str] = DailyActivityPointDTO(date=day_str)
+
+    # 1. User questions in period + top questions + top active users
+    msg_rows = (
+        await db.execute(
+            select(Message.content, Message.created_at, User.email)
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .outerjoin(User, Conversation.created_by == User.id)
+            .where(
+                Conversation.workspace_id == ws.id,
+                Message.role == "user",
+                Message.created_at >= start_day,
+            )
+            .order_by(Message.created_at.desc())
+        )
+    ).all()
+
+    total_questions_period = 0
+    question_counts: Dict[str, Dict] = {}
+    user_counts: Dict[str, int] = {}
+
+    for content, created_at, user_email in msg_rows:
+        total_questions_period += 1
+        if created_at:
+            day_key = created_at.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            if day_key in buckets:
+                buckets[day_key].questions += 1
+
+        clean_q = " ".join((content or "").split()).strip()
+        if clean_q:
+            q_key = clean_q[:120].lower()
+            entry = question_counts.get(q_key)
+            if not entry:
+                question_counts[q_key] = {
+                    "question": clean_q[:120],
+                    "count": 1,
+                    "last_asked_at": created_at,
+                }
+            else:
+                entry["count"] += 1
+
+        if user_email:
+            user_counts[user_email] = user_counts.get(user_email, 0) + 1
+
+    # 2. Documents uploaded in period + status breakdown + space breakdown
+    doc_rows = (
+        await db.execute(
+            select(Document.status, Document.size_bytes, Document.space_id, Document.created_at)
+            .where(
+                Document.workspace_id == ws.id,
+                Document.status != DocumentStatus.DELETED.value,
+            )
+        )
+    ).all()
+
+    total_documents_period = 0
+    status_breakdown: Dict[str, int] = {}
+    space_doc_map: Dict[Optional[uuid.UUID], Dict[str, int]] = {}
+
+    for doc_status, size_bytes, space_id, created_at in doc_rows:
+        status_breakdown[doc_status] = status_breakdown.get(doc_status, 0) + 1
+        sp = space_doc_map.setdefault(space_id, {"count": 0, "bytes": 0})
+        sp["count"] += 1
+        sp["bytes"] += int(size_bytes or 0)
+
+        if created_at:
+            dt_utc = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+            if dt_utc >= start_day:
+                total_documents_period += 1
+                day_key = dt_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
+                if day_key in buckets:
+                    buckets[day_key].documents += 1
+
+    # 3. Usage cost in period
+    usage_rows = (
+        await db.execute(
+            select(UsageEvent.cost_usd, UsageEvent.created_at)
+            .where(
+                UsageEvent.workspace_id == ws.id,
+                UsageEvent.created_at >= start_day,
+            )
+        )
+    ).all()
+
+    total_cost_period = 0.0
+    for cost_usd, created_at in usage_rows:
+        c_val = float(cost_usd or 0.0)
+        total_cost_period += c_val
+        if created_at:
+            dt_utc = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+            day_key = dt_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            if day_key in buckets:
+                buckets[day_key].cost_usd = round(buckets[day_key].cost_usd + c_val, 6)
+
+    # 4. AI Quality metrics (feedback + latency + insufficient evidence)
+    fb_row = (
+        await db.execute(
+            select(
+                func.count(MessageFeedback.id),
+                func.coalesce(func.sum(case((MessageFeedback.rating == 1, 1), else_=0)), 0),
+                func.coalesce(func.sum(case((MessageFeedback.rating == -1, 1), else_=0)), 0),
+            ).where(MessageFeedback.workspace_id == ws.id)
+        )
+    ).one()
+    total_fb = int(fb_row[0] or 0)
+    helpful_cnt = int(fb_row[1] or 0)
+    needs_info_cnt = int(fb_row[2] or 0)
+    helpful_pct = round((helpful_cnt / total_fb) * 100.0, 1) if total_fb > 0 else None
+
+    asst_row = (
+        await db.execute(
+            select(
+                func.avg(case((Message.latency_ms > 0, Message.latency_ms), else_=None)),
+                func.coalesce(func.sum(case((Message.insufficient_evidence.is_(True), 1), else_=0)), 0),
+            )
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .where(
+                Conversation.workspace_id == ws.id,
+                Message.role == "assistant",
+            )
+        )
+    ).one()
+    avg_latency_ms = int(round(float(asst_row[0] or 0)))
+    insufficient_cnt = int(asst_row[1] or 0)
+
+    # 5. Space names lookup
+    spaces = (
+        await db.execute(select(KnowledgeSpace).where(KnowledgeSpace.workspace_id == ws.id))
+    ).scalars().all()
+    space_names = {s.id: s.name for s in spaces}
+
+    space_breakdown: List[SpaceBreakdownDTO] = []
+    for sid, stats in space_doc_map.items():
+        name = space_names.get(sid, "General Company Access") if sid else "General Company Access"
+        space_breakdown.append(
+            SpaceBreakdownDTO(
+                space_name=name,
+                document_count=stats["count"],
+                storage_bytes=stats["bytes"],
+            )
+        )
+    space_breakdown.sort(key=lambda x: x.document_count, reverse=True)
+
+    top_questions = [
+        TopQuestionDTO(**v)
+        for v in sorted(question_counts.values(), key=lambda x: x["count"], reverse=True)[:6]
+    ]
+    top_active_users = [
+        ActiveUserDTO(email=email, questions_count=cnt)
+        for email, cnt in sorted(user_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+    ]
+
+    return CompanyAnalyticsDTO(
+        days=days,
+        total_questions_period=total_questions_period,
+        total_documents_period=total_documents_period,
+        total_cost_usd_period=round(total_cost_period, 4),
+        daily_activity=list(buckets.values()),
+        ai_quality=AIQualityDTO(
+            helpful_count=helpful_cnt,
+            needs_info_count=needs_info_cnt,
+            total_feedback=total_fb,
+            helpful_rate_pct=helpful_pct,
+            avg_latency_ms=avg_latency_ms,
+            insufficient_evidence_count=insufficient_cnt,
+        ),
+        top_questions=top_questions,
+        space_breakdown=space_breakdown,
+        top_active_users=top_active_users,
+        document_status_breakdown=status_breakdown,
     )
 
 
