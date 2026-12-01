@@ -84,7 +84,7 @@ async def _space_doc_counts(db: AsyncSession, workspace_id: uuid.UUID) -> Dict[u
     out: Dict[uuid.UUID, int] = {}
     for sid, cnt in rows:
         if sid is not None:
-            out[sid] = int(cnt)
+            out[sid] = cnt
     return out
 
 
@@ -187,7 +187,7 @@ async def get_company_overview(
     quota_service = QuotaService(doc_repo, usage_repo, ws_repo)
 
     member_count = await ws_repo.count_workspace_members(ws.id)
-    pending_requests = int(
+    pending_requests = (
         await db.scalar(
             select(func.count(WorkspaceJoinRequest.id)).where(
                 WorkspaceJoinRequest.workspace_id == ws.id,
@@ -211,7 +211,7 @@ async def get_company_overview(
     ).one()
     total_docs = doc_row[0]
     ready_docs = int(doc_row[1] or 0)
-    storage_bytes = int(doc_row[2] or 0)
+    storage_bytes = doc_row[2] or 0
 
     limits = await quota_service.get_tier_limits(ws.id)
     monthly_questions = await usage_repo.count_monthly_questions(ws.id)
@@ -228,7 +228,7 @@ async def get_company_overview(
     helpful_count = int(fb_row[1] or 0)
     helpful_rate_pct = round((helpful_count / total_feedback) * 100.0, 1) if total_feedback > 0 else None
 
-    spaces_count = int(
+    spaces_count = (
         await db.scalar(select(func.count(KnowledgeSpace.id)).where(KnowledgeSpace.workspace_id == ws.id)) or 0
     )
     gaps_raw = await conv_repo.list_knowledge_gaps(ws.id, limit=8, include_resolved=False)
@@ -331,7 +331,7 @@ async def get_company_analytics(
         status_breakdown[doc_status] = status_breakdown.get(doc_status, 0) + 1
         sp = space_doc_map.setdefault(space_id, {"count": 0, "bytes": 0})
         sp["count"] += 1
-        sp["bytes"] += int(size_bytes or 0)
+        sp["bytes"] += size_bytes or 0
 
         if created_at:
             dt_utc = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
@@ -372,7 +372,7 @@ async def get_company_analytics(
             ).where(MessageFeedback.workspace_id == ws.id)
         )
     ).one()
-    total_fb = int(fb_row[0] or 0)
+    total_fb = fb_row[0] or 0
     helpful_cnt = int(fb_row[1] or 0)
     needs_info_cnt = int(fb_row[2] or 0)
     helpful_pct = round((helpful_cnt / total_fb) * 100.0, 1) if total_fb > 0 else None
@@ -390,7 +390,7 @@ async def get_company_analytics(
             )
         )
     ).one()
-    avg_latency_ms = int(round(float(asst_row[0] or 0)))
+    avg_latency_ms = round(float(asst_row[0] or 0))
     insufficient_cnt = int(asst_row[1] or 0)
 
     # 5. Space names lookup
