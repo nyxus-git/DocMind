@@ -3,6 +3,7 @@
 
 ---
 
+
 ## 🚀 Overview
 DocMind is a compliance-grade document intelligence platform built for professionals, researchers, and analysts. Rather than acting as an ungrounded conversational chatbot, DocMind guarantees **verifiable factual answers**:
 - **Source-Only Mode:** Explicit abstention when evidence is absent ("I could not find enough information in the selected documents to answer this reliably").
