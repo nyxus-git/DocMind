@@ -392,8 +392,22 @@ export function WorkspaceWebhooksPanel({
   }, [workspaceId, canManage, onAuthError, toast]);
 
   useEffect(() => {
-    reloadWebhooks();
-  }, [reloadWebhooks]);
+    if (!workspaceId || !canManage) return;
+    let cancelled = false;
+    ApiClient.listWebhooks(workspaceId)
+      .then(list => {
+        if (!cancelled) setWebhooks(list);
+      })
+      .catch(err => {
+        if (!cancelled) {
+          if (!onAuthError?.(err)) toast(err instanceof Error ? err.message : 'Failed to load webhooks.', 'error');
+          setWebhooks([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceId, canManage, onAuthError, toast]);
 
   if (!canManage) {
     return (

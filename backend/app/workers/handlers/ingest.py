@@ -10,6 +10,7 @@ from app.adapters.storage.base import ObjectStorage
 from app.adapters.storage.local import get_storage
 from app.core.exceptions import DocMindException
 from app.ingestion.chunker import StructureAwareChunker
+from app.ingestion.classifier import classify_document_tags
 from app.ingestion.parsers.docx import parse_docx
 from app.ingestion.parsers.pdf import parse_pdf
 from app.ingestion.parsers.structured import parse_csv, parse_html, parse_json_doc
@@ -115,7 +116,11 @@ async def handle_ingest_job(
             processing_version=doc.processing_version
         )
 
-        # 8. Mark document READY
+        # 8. Auto-classify document tags if not manually set, then mark READY
+        if not doc.tags:
+            sample_text = " ".join(c["content"] for c in chunks_data[:5])
+            doc.tags = classify_document_tags(doc.filename, sample_text)
+
         await doc_repo.update_status(
             document_id=doc.id,
             status=DocumentStatus.READY.value,

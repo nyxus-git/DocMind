@@ -221,3 +221,58 @@ class CompanyAnalyticsDTO(BaseModel):
     document_status_breakdown: Dict[str, int] = Field(default_factory=dict)
 
 
+class CreateConnectorRequest(BaseModel):
+    connector_type: str = Field(description="S3 or R2")
+    display_name: str = Field(min_length=2, max_length=120)
+    bucket: str = Field(min_length=2, max_length=255)
+    prefix: Optional[str] = Field(default="", max_length=255)
+    region: Optional[str] = Field(default="us-east-1", max_length=64)
+    endpoint_url: Optional[str] = Field(default=None, max_length=512)
+    space_id: Optional[uuid.UUID] = None
+    auto_sync: bool = True
+    sync_interval_minutes: int = Field(default=60, ge=5, le=10080)
+    access_key_id: Optional[str] = Field(default=None, max_length=255)
+    secret_access_key: Optional[str] = Field(default=None, max_length=255)
+    role_arn: Optional[str] = Field(default=None, max_length=512)
+
+
+class UpdateConnectorRequest(BaseModel):
+    display_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    auto_sync: Optional[bool] = None
+    sync_interval_minutes: Optional[int] = Field(default=None, ge=5, le=10080)
+    disabled: Optional[bool] = None
+
+
+class ConnectorDTO(BaseModel):
+    id: uuid.UUID
+    workspace_id: uuid.UUID
+    connector_type: str
+    display_name: str
+    bucket: str
+    prefix: str = ""
+    region: str = "us-east-1"
+    endpoint_url: Optional[str] = None
+    space_id: Optional[uuid.UUID] = None
+    auto_sync: bool = True
+    sync_interval_minutes: int = 60
+    credential_hint: str = "••••"
+    sync_status: str
+    last_synced_at: Optional[datetime] = None
+    last_error: Optional[str] = None
+    files_synced_total: int = 0
+    created_at: datetime
+
+
+class ConnectorSyncJobDTO(BaseModel):
+    id: uuid.UUID
+    connector_id: uuid.UUID
+    status: str
+    files_discovered: int = 0
+    files_synced: int = 0
+    files_skipped: int = 0
+    files_failed: int = 0
+    error_log: List[Dict[str, str]] = Field(default_factory=list)
+    started_at: datetime
+    finished_at: Optional[datetime] = None
+
+

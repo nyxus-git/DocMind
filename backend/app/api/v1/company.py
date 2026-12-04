@@ -47,6 +47,9 @@ from app.schemas.company import (
     CompanyJoinRequestDTO,
     CompanyOverviewDTO,
     CompanySettingsDTO,
+    ConnectorDTO,
+    ConnectorSyncJobDTO,
+    CreateConnectorRequest,
     CreateSpaceRequest,
     DailyActivityPointDTO,
     DecideJoinRequestRequest,
@@ -61,6 +64,7 @@ from app.schemas.company import (
     SpaceBreakdownDTO,
     TopQuestionDTO,
     UpdateCompanySettingsRequest,
+    UpdateConnectorRequest,
     UpdateSpaceRequest,
 )
 from app.schemas.workspace import WorkspaceMemberDTO
@@ -1090,3 +1094,193 @@ async def resolve_company_knowledge_gap(
         metadata={"note": updated["resolution_note"] or ""},
     )
     return KnowledgeGapResolutionDTO(**updated)
+
+
+def _to_connector_dto(conn, creds_hint: str) -> ConnectorDTO:
+    cfg = dict(conn.settings or {})
+    return ConnectorDTO(
+        id=conn.id,
+        workspace_id=conn.workspace_id,
+        connector_type=conn.connector_type,
+        display_name=conn.display_name,
+        bucket=cfg.get("bucket", ""),
+        prefix=cfg.get("prefix", ""),
+        region=cfg.get("region", "us-east-1"),
+        endpoint_url=cfg.get("endpoint_url"),
+        space_id=uuid.UUID(cfg["space_id"]) if cfg.get("space_id") else None,
+        auto_sync=bool(cfg.get("auto_sync", True)),
+        sync_interval_minutes=int(cfg.get("sync_interval_minutes") or 60),
+        credential_hint=creds_hint,
+        sync_status=conn.sync_status,
+        last_synced_at=conn.last_synced_at,
+        last_error=conn.last_error,
+        files_synced_total=conn.files_synced_total,
+        created_at=conn.created_at,
+    )
+
+
+@router.get("/connectors", response_model=List[ConnectorDTO])
+async def list_company_connectors(
+    ctx: WorkspaceContext = Depends(require_company_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.connectors import S3ConnectorService, decrypt_credentials, mask_credential
+
+    svc = S3ConnectorService(db)
+    conns = await svc.list_connectors(ctx.workspace.id)
+    out: List[ConnectorDTO] = []
+    for c in conns:
+        hint = "••••"
+        try:
+            creds = decrypt_credentials(c.credentials_encrypted)
+            hint = mask_credential(creds.get("access_key_id") or creds.get("role_arn"))
+        except Exception:
+            pass
+        out.append(_to_connector_dto(c, hint))
+    return out
+
+
+@router.post("/connectors", response_model=ConnectorDTO, status_code=status.HTTP_201_CREATED)
+async def create_company_connector(
+    req: CreateConnectorRequest,
+    ctx: WorkspaceContext = Depends(require_company_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.models.enums import ConnectorType
+    from app.services.connectors import S3ConnectorService, mask_credential
+
+    ctype = req.connector_type.strip().upper()
+    if ctype not in (ConnectorType.S3.value, ConnectorType.R2.value):
+        raise DocMindException(status_code=400, code="INVALID_CONNECTOR_TYPE", title="Bad Request", detail="Connector type must be S3 or R2.")
+
+    if not req.role_arn and not (req.access_key_id and req.secret_access_key):
+        raise DocMindException(
+            status_code=400,
+            code="MISSING_CREDENTIALS",
+            title="Bad Request",
+            detail="Provide either an IAM Role ARN or Access Key ID + Secret Access Key.",
+        )
+
+    cfg = {
+        "bucket": req.bucket.strip(),
+        "prefix": (req.prefix or "").strip(),
+        "region": (req.region or ("auto" if ctype == "R2" else "us-east-1")).strip(),
+        "endpoint_url": (req.endpoint_url or "").strip() or None,
+        "space_id": str(req.space_id) if req.space_id else None,
+        "auto_sync": req.auto_sync,
+        "sync_interval_minutes": req.sync_interval_minutes,
+    }
+    creds = {
+        "access_key_id": (req.access_key_id or "").strip(),
+        "secret_access_key": (req.secret_access_key or "").strip(),
+        "role_arn": (req.role_arn or "").strip(),
+    }
+
+    svc = S3ConnectorService(db)
+    conn = await svc.create_connector(
+        workspace_id=ctx.workspace.id,
+        user_id=ctx.user.id,
+        connector_type=ctype,
+        display_name=req.display_name,
+        cfg=cfg,
+        creds=creds,
+    )
+    hint = mask_credential(creds.get("access_key_id") or creds.get("role_arn"))
+    return _to_connector_dto(conn, hint)
+
+
+@router.post("/connectors/{connector_id}/sync", response_model=ConnectorSyncJobDTO)
+async def sync_company_connector(
+    connector_id: uuid.UUID,
+    ctx: WorkspaceContext = Depends(require_company_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.connectors import S3ConnectorService
+
+    svc = S3ConnectorService(db)
+    job = await svc.sync_connector(ctx.workspace.id, connector_id, ctx.user.id)
+    return ConnectorSyncJobDTO(
+        id=job.id,
+        connector_id=job.connector_id,
+        status=job.status,
+        files_discovered=job.files_discovered,
+        files_synced=job.files_synced,
+        files_skipped=job.files_skipped,
+        files_failed=job.files_failed,
+        error_log=list(job.error_log or []),
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+    )
+
+
+@router.get("/connectors/{connector_id}/jobs", response_model=List[ConnectorSyncJobDTO])
+async def list_connector_sync_jobs(
+    connector_id: uuid.UUID,
+    ctx: WorkspaceContext = Depends(require_company_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.connectors import S3ConnectorService
+
+    svc = S3ConnectorService(db)
+    jobs = await svc.list_sync_jobs(ctx.workspace.id, connector_id)
+    return [
+        ConnectorSyncJobDTO(
+            id=j.id,
+            connector_id=j.connector_id,
+            status=j.status,
+            files_discovered=j.files_discovered,
+            files_synced=j.files_synced,
+            files_skipped=j.files_skipped,
+            files_failed=j.files_failed,
+            error_log=list(j.error_log or []),
+            started_at=j.started_at,
+            finished_at=j.finished_at,
+        )
+        for j in jobs
+    ]
+
+
+@router.patch("/connectors/{connector_id}", response_model=ConnectorDTO)
+async def update_company_connector(
+    connector_id: uuid.UUID,
+    req: UpdateConnectorRequest,
+    ctx: WorkspaceContext = Depends(require_company_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.models.enums import ConnectorSyncStatus
+    from app.services.connectors import S3ConnectorService, decrypt_credentials, mask_credential
+
+    svc = S3ConnectorService(db)
+    conn = await svc.get_connector(ctx.workspace.id, connector_id)
+    cfg = dict(conn.settings or {})
+    if req.display_name is not None:
+        conn.display_name = req.display_name.strip()
+    if req.auto_sync is not None:
+        cfg["auto_sync"] = req.auto_sync
+    if req.sync_interval_minutes is not None:
+        cfg["sync_interval_minutes"] = req.sync_interval_minutes
+    if req.disabled is not None:
+        conn.sync_status = ConnectorSyncStatus.DISABLED.value if req.disabled else ConnectorSyncStatus.IDLE.value
+    conn.settings = cfg
+    await db.flush()
+
+    hint = "••••"
+    try:
+        creds = decrypt_credentials(conn.credentials_encrypted)
+        hint = mask_credential(creds.get("access_key_id") or creds.get("role_arn"))
+    except Exception:
+        pass
+    return _to_connector_dto(conn, hint)
+
+
+@router.delete("/connectors/{connector_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_company_connector(
+    connector_id: uuid.UUID,
+    ctx: WorkspaceContext = Depends(require_company_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.connectors import S3ConnectorService
+
+    svc = S3ConnectorService(db)
+    await svc.delete_connector(ctx.workspace.id, ctx.user.id, connector_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

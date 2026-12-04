@@ -35,7 +35,9 @@ export function DashboardView() {
   useEffect(() => {
     if (!session.workspaceId) return;
     let active = true;
-    setLoadingCompliance(true);
+    const timer = setTimeout(() => {
+      if (active) setLoadingCompliance(true);
+    }, 0);
     ApiClient.getWorkspaceComplianceSummary(session.workspaceId)
       .then(res => {
         if (active) setCompliance(res);
@@ -44,10 +46,12 @@ export function DashboardView() {
         // graceful fallback if not yet scanned
       })
       .finally(() => {
+        clearTimeout(timer);
         if (active) setLoadingCompliance(false);
       });
     return () => {
       active = false;
+      clearTimeout(timer);
     };
   }, [session.workspaceId, documents.length]);
 

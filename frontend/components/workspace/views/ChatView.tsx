@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ApiClient, ApiError, CitationDTO, MessageDTO } from '../../../lib/api';
 import { timeAgo } from '../../../lib/format';
 import { Button, Spinner } from '../../ui/Button';
@@ -63,7 +63,15 @@ export function ChatView() {
   const [historySearch, setHistorySearch] = useState('');
   const [deletingConvId, setDeletingConvId] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
-  const [speechSupported, setSpeechSupported] = useState(false);
+  const speechSupported = useSyncExternalStore(
+    () => () => {},
+    () => {
+      if (typeof window === 'undefined') return false;
+      const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
+      return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
+    },
+    () => false,
+  );
   const [savingInsightId, setSavingInsightId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -73,10 +81,6 @@ export function ChatView() {
   const idCounter = useRef(0);
 
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
-      setSpeechSupported(Boolean(w.SpeechRecognition || w.webkitSpeechRecognition));
-    }
     return () => {
       abortRef.current?.abort();
       recognitionRef.current?.stop();

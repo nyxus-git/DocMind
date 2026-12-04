@@ -84,3 +84,15 @@ class DocumentErrorCode(str, enum.Enum):
     STORAGE_UNAVAILABLE = "STORAGE_UNAVAILABLE"
     PROCESSING_TIMEOUT = "PROCESSING_TIMEOUT"
     UNKNOWN_PROCESSING_ERROR = "UNKNOWN_PROCESSING_ERROR"
+
+
+class ConnectorType(str, enum.Enum):
+    S3 = "S3"
+    R2 = "R2"
+
+
+class ConnectorSyncStatus(str, enum.Enum):
+    IDLE = "IDLE"
+    SYNCING = "SYNCING"
+    ERROR = "ERROR"
+    DISABLED = "DISABLED"

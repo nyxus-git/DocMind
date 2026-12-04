@@ -31,8 +31,9 @@ import { UploadModal } from '../workspace/UploadModal';
 import { WorkspaceContextValue, WorkspaceProvider } from '../workspace/WorkspaceContext';
 import { LibraryView } from '../workspace/views/LibraryView';
 import { CompanyAnalyticsPanel } from './CompanyAnalyticsPanel';
+import { CompanyIntegrationsPanel } from './CompanyIntegrationsPanel';
 
-type CompanyTab = 'overview' | 'analytics' | 'ask' | 'documents' | 'employees' | 'spaces' | 'policy' | 'gaps' | 'governance';
+type CompanyTab = 'overview' | 'analytics' | 'integrations' | 'ask' | 'documents' | 'employees' | 'spaces' | 'policy' | 'gaps' | 'governance';
 
 function companyMonogram(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
@@ -570,6 +571,7 @@ export function CompanyConsoleInner({
     ? [
         { id: 'overview', label: 'Dashboard', icon: 'grid' },
         { id: 'analytics', label: 'Analytics', icon: 'table' },
+        { id: 'integrations', label: 'Integrations', icon: 'layers' },
         { id: 'ask', label: 'Ask AI', icon: 'chat' },
         { id: 'documents', label: 'Documents', icon: 'file', badge: documents.length || undefined },
         { id: 'employees', label: 'Employees', icon: 'users', badge: pendingJoinReqs.length || undefined },
@@ -765,7 +767,9 @@ export function CompanyConsoleInner({
                     ? 'Admin Dashboard'
                     : tab === 'analytics'
                       ? 'Workspace Analytics'
-                      : tab === 'spaces'
+                      : tab === 'integrations'
+                        ? 'Cloud Integrations'
+                        : tab === 'spaces'
                       ? 'Departments & Spaces'
                       : tab === 'gaps'
                         ? 'Knowledge Gaps'
@@ -821,6 +825,10 @@ export function CompanyConsoleInner({
               <>
                 {tab === 'analytics' && (
                   <CompanyAnalyticsPanel onOpenGaps={() => setTab('gaps')} />
+                )}
+
+                {tab === 'integrations' && (
+                  <CompanyIntegrationsPanel spaces={spaces} onDocumentsSynced={() => void loadAll()} />
                 )}
 
                 {tab === 'overview' && overview && (() => {

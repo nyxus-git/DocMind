@@ -242,6 +242,52 @@ export interface CompanyAnalyticsDTO {
   document_status_breakdown: Record<string, number>;
 }
 
+export interface ConnectorDTO {
+  id: string;
+  workspace_id: string;
+  connector_type: 'S3' | 'R2' | string;
+  display_name: string;
+  bucket: string;
+  prefix: string;
+  region: string;
+  endpoint_url?: string | null;
+  space_id?: string | null;
+  auto_sync: boolean;
+  sync_interval_minutes: number;
+  credential_hint: string;
+  sync_status: string;
+  last_synced_at?: string | null;
+  last_error?: string | null;
+  files_synced_total: number;
+  created_at: string;
+}
+
+export interface ConnectorSyncJobDTO {
+  id: string;
+  connector_id: string;
+  status: string;
+  files_discovered: number;
+  files_synced: number;
+  files_skipped: number;
+  files_failed: number;
+  error_log: { key: string; error: string }[];
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface CreateConnectorPayload {
+  connector_type: 'S3' | 'R2';
+  display_name: string;
+  bucket: string;
+  prefix?: string;
+  region?: string;
+  endpoint_url?: string;
+  space_id?: string;
+  access_key_id?: string;
+  secret_access_key?: string;
+  role_arn?: string;
+}
+
 export interface EmployeePortalInfoDTO {
   workspace_id?: string;
   company_name: string;
@@ -1453,6 +1499,41 @@ export class ApiClient {
 
   static async getCompanyAnalytics(days: number = 14): Promise<CompanyAnalyticsDTO> {
     return this.request<CompanyAnalyticsDTO>(`/company/analytics?days=${days}`);
+  }
+
+  static async listConnectors(): Promise<ConnectorDTO[]> {
+    return this.request<ConnectorDTO[]>('/company/connectors');
+  }
+
+  static async createConnector(payload: CreateConnectorPayload): Promise<ConnectorDTO> {
+    return this.request<ConnectorDTO>('/company/connectors', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  static async syncConnector(connectorId: string): Promise<ConnectorSyncJobDTO> {
+    return this.request<ConnectorSyncJobDTO>(`/company/connectors/${connectorId}/sync`, {
+      method: 'POST',
+    });
+  }
+
+  static async listConnectorJobs(connectorId: string): Promise<ConnectorSyncJobDTO[]> {
+    return this.request<ConnectorSyncJobDTO[]>(`/company/connectors/${connectorId}/jobs`);
+  }
+
+  static async deleteConnector(connectorId: string): Promise<void> {
+    await this.request<void>(`/company/connectors/${connectorId}`, { method: 'DELETE' });
+  }
+
+  static async updateConnector(
+    connectorId: string,
+    payload: { display_name?: string; auto_sync?: boolean; sync_interval_minutes?: number; disabled?: boolean },
+  ): Promise<ConnectorDTO> {
+    return this.request<ConnectorDTO>(`/company/connectors/${connectorId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
   }
 
   static async getCompanySettings(): Promise<CompanySettingsDTO> {

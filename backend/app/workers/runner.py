@@ -84,15 +84,19 @@ async def run_worker():
         async with AsyncSessionLocal() as session:
             job_repo = JobRepository(session)
 
-            # Periodically reset stale crashed jobs every 30 iterations (~60s)
+            # Periodically reset stale crashed jobs & run scheduled connector auto-syncs (~60s)
             if loop_count % 30 == 0:
                 try:
                     recovered = await job_repo.reset_stale_jobs(lease_seconds=300)
                     if recovered > 0:
                         logger.info(f"Recovered {recovered} stale jobs back to queue.")
+                    from app.services.connectors import S3ConnectorService
+                    conn_synced = await S3ConnectorService(session, storage=storage).run_due_connector_syncs()
+                    if conn_synced > 0:
+                        logger.info(f"Auto-synced {conn_synced} scheduled cloud connector(s).")
                     await session.commit()
                 except Exception as e:
-                    logger.warning(f"Error resetting stale jobs: {e}")
+                    logger.warning(f"Error in periodic maintenance/auto-sync: {e}")
                     await session.rollback()
 
             # Claim next job

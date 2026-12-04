@@ -27,8 +27,24 @@ export function CompanyAnalyticsPanel({ onOpenGaps }: { onOpenGaps?: () => void 
   }, []);
 
   useEffect(() => {
-    void load(days);
-  }, [days, load]);
+    let cancelled = false;
+    ApiClient.getCompanyAnalytics(days)
+      .then(res => {
+        if (!cancelled) {
+          setData(res);
+          setError(null);
+        }
+      })
+      .catch(err => {
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Could not load analytics.');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [days]);
 
   if (loading && !data) {
     return (

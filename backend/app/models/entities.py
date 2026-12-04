@@ -439,3 +439,41 @@ class SavedInsight(Base):
 
     workspace = relationship("Workspace", back_populates="insights")
 
+
+class WorkspaceConnector(Base):
+    __tablename__ = "workspace_connectors"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, nullable=False)
+    connector_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    credentials_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    settings: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    sync_status: Mapped[str] = mapped_column(String(32), default="IDLE", nullable=False)
+    last_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    files_synced_total: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_by: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
+
+    sync_jobs = relationship("ConnectorSyncJob", back_populates="connector", cascade="all, delete-orphan")
+
+
+class ConnectorSyncJob(Base):
+    __tablename__ = "connector_sync_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    connector_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspace_connectors.id", ondelete="CASCADE"), index=True, nullable=False)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="RUNNING", nullable=False)
+    files_discovered: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    files_synced: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    files_skipped: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    files_failed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_log: Mapped[Optional[list]] = mapped_column(JSONB, default=list, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    connector = relationship("WorkspaceConnector", back_populates="sync_jobs")
+
