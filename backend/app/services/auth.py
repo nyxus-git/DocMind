@@ -1,8 +1,11 @@
 import hashlib
+import hmac
 import re
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.email.base import EmailProvider
 from app.adapters.email.smtp import get_email_provider
@@ -20,7 +23,7 @@ from app.core.security import (
     verify_email_verification_token,
     verify_password,
 )
-from app.models.entities import RefreshSession, User, Workspace
+from app.models.entities import EmailOtp, RefreshSession, User, Workspace
 from app.models.enums import JoinPolicy, UserStatus, WorkspaceRole, WorkspaceTier, WorkspaceType
 from app.repositories.user import UserRepository
 from app.repositories.workspace import WorkspaceRepository
@@ -307,6 +310,10 @@ class AuthService:
             await self.email_provider.send_verification_email(user.email, verification_link)
         except Exception:
             pass
+        try:
+            await self.send_email_otp(user.email, purpose="verify_email")
+        except Exception:
+            pass
 
         return user, active_workspace, verification_token
 
@@ -447,6 +454,9 @@ class AuthService:
                 detail="Please verify your email address before signing in. Check your inbox or request a new link."
             )
 
+        return await self._issue_session_tokens(user)
+
+    async def _issue_session_tokens(self, user: User) -> Tuple[TokenResponse, str, UserSummaryDTO]:
         try:
             await self.workspace_repo.accept_pending_invitations_for_user(user.id, user.email)
         except Exception:
@@ -461,8 +471,7 @@ class AuthService:
         active_ws_id = str(active_ws.id) if active_ws else None
 
         access_token = create_access_token(user_id=str(user.id), workspace_id=active_ws_id)
-        
-        # Issue rotating refresh token
+
         refresh_raw = generate_secure_token(48)
         refresh_hash = hash_token(refresh_raw)
         expires_at = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
@@ -507,6 +516,119 @@ class AuthService:
         )
 
         return token_resp, refresh_raw, user_dto
+
+    @staticmethod
+    def _hash_otp(email: str, purpose: str, code: str) -> str:
+        raw = f"{email.strip().lower()}:{purpose}:{code.strip()}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    async def send_email_otp(self, email: str, purpose: str = "login") -> Optional[str]:
+        """Generates a 6-digit OTP, stores its hash with 10m expiry, and sends it via EmailProvider."""
+        clean_email = email.strip().lower()
+        clean_purpose = purpose if purpose in ("login", "verify_email") else "login"
+        user = await self.user_repo.get_by_email(clean_email)
+        if not user or user.status == UserStatus.SUSPENDED.value:
+            return None
+
+        code = f"{secrets.randbelow(1000000):06d}"
+        otp_rec = EmailOtp(
+            email=clean_email,
+            purpose=clean_purpose,
+            code_hash=self._hash_otp(clean_email, clean_purpose, code),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        )
+        self.db.add(otp_rec)
+        await self.db.flush()
+
+        subject = "Your DocMind Verification Code" if clean_purpose == "verify_email" else "Your DocMind Sign-In OTP"
+        html = (
+            f"<div style='font-family:sans-serif;max-width:480px;margin:auto;padding:24px;'>"
+            f"<h2 style='margin:0 0 12px;'>{subject}</h2>"
+            f"<p style='color:#444;'>Use this 6-digit code to continue. It expires in <strong>10 minutes</strong>.</p>"
+            f"<div style='font-size:32px;font-weight:700;letter-spacing:8px;padding:16px 20px;"
+            f"background:#f4f4f5;border-radius:10px;text-align:center;margin:20px 0;'>{code}</div>"
+            f"<p style='color:#666;font-size:12px;'>If you did not request this code, you can safely ignore this email.</p>"
+            f"</div>"
+        )
+        text = f"{subject}: {code} (valid for 10 minutes)."
+        try:
+            await self.email_provider.send_email(clean_email, subject, html, text)
+        except Exception:
+            pass
+        return code
+
+    async def verify_email_otp(
+        self, email: str, otp: str, purpose: str = "login"
+    ) -> Tuple[TokenResponse, str, UserSummaryDTO]:
+        """Verifies a 6-digit OTP and issues session tokens."""
+        clean_email = email.strip().lower()
+        clean_purpose = purpose if purpose in ("login", "verify_email") else "login"
+
+        res = await self.db.execute(
+            select(EmailOtp)
+            .where(
+                EmailOtp.email == clean_email,
+                EmailOtp.purpose == clean_purpose,
+                EmailOtp.consumed_at.is_(None),
+            )
+            .order_by(EmailOtp.created_at.desc())
+            .limit(1)
+        )
+        otp_rec = res.scalar_one_or_none()
+        now = datetime.now(timezone.utc)
+
+        if not otp_rec:
+            raise DocMindException(
+                status_code=400,
+                code="INVALID_OTP",
+                title="Invalid Code",
+                detail="No active OTP found. Please request a new 6-digit code.",
+            )
+
+        exp = otp_rec.expires_at if otp_rec.expires_at.tzinfo else otp_rec.expires_at.replace(tzinfo=timezone.utc)
+        if exp < now:
+            raise DocMindException(
+                status_code=400,
+                code="OTP_EXPIRED",
+                title="Code Expired",
+                detail="This 6-digit code has expired. Please request a new one.",
+            )
+
+        if otp_rec.attempts >= 5:
+            raise DocMindException(
+                status_code=429,
+                code="OTP_MAX_ATTEMPTS",
+                title="Too Many Attempts",
+                detail="Too many incorrect attempts. Please request a new 6-digit code.",
+            )
+
+        expected_hash = self._hash_otp(clean_email, clean_purpose, otp)
+        if not hmac.compare_digest(otp_rec.code_hash, expected_hash):
+            otp_rec.attempts += 1
+            await self.db.flush()
+            raise DocMindException(
+                status_code=400,
+                code="INVALID_OTP",
+                title="Incorrect Code",
+                detail="The 6-digit code you entered is incorrect.",
+            )
+
+        user = await self.user_repo.get_by_email(clean_email)
+        if not user or user.status == UserStatus.SUSPENDED.value:
+            raise DocMindException(
+                status_code=403,
+                code="ACCOUNT_SUSPENDED",
+                title="Access Denied",
+                detail="Account not found or suspended.",
+            )
+
+        otp_rec.consumed_at = now
+        if not user.verified_at:
+            user.verified_at = now
+            user.status = UserStatus.ACTIVE.value
+        await self.db.flush()
+
+        return await self._issue_session_tokens(user)
 
     async def refresh_session(self, raw_refresh_token: str) -> Tuple[TokenResponse, str]:
         t_hash = hash_token(raw_refresh_token)

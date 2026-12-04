@@ -1,7 +1,7 @@
 import asyncio
 import uuid
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 from app.adapters.ai.base import EmbeddingProvider, LLMProvider, LLMResult
@@ -57,6 +57,15 @@ class MockLLMProvider(LLMProvider):
             model="gemini-3.8-flash",
             latency_ms=120
         )
+
+    async def generate_stream(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        max_tokens: int = 4000,
+        temperature: float = 0.2
+    ) -> AsyncIterator[str]:
+        yield "Mock answer"
 
 
 async def _run_test_rag_pipeline():

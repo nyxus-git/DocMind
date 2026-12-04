@@ -91,21 +91,74 @@ function CompanyPortalAuthCard({
   onAuthenticated: () => void;
 }) {
   const [view, setView] = useState<'signin' | 'forgot'>('signin');
+  const [signinMethod, setSigninMethod] = useState<'password' | 'otp'>('password');
   const [email, setEmail] = useState(prefillEmail);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [fieldErrors, setFieldErrors] = useState<{ email?: string; password?: string; otp?: string }>({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const initials = companyMonogram(portal.company_name);
 
+  useEffect(() => {
+    if (otpCooldown <= 0) return;
+    const t = setTimeout(() => setOtpCooldown(c => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [otpCooldown]);
+
+  const validateEmail = (val: string): string | undefined => {
+    const v = val.trim();
+    if (!v) return 'Company email ID is required.';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v)) return 'Enter a valid email address.';
+    return undefined;
+  };
+
+  const domainMismatchHint = (() => {
+    const trimmed = email.trim().toLowerCase();
+    const at = trimmed.indexOf('@');
+    if (at < 1 || portal.allowed_domains.length === 0) return null;
+    const dom = trimmed.slice(at + 1);
+    if (!dom.includes('.')) return null;
+    if (!portal.allowed_domains.some(d => d.toLowerCase() === dom)) {
+      return `Expected company domain: @${portal.allowed_domains.join(', @')}`;
+    }
+    return null;
+  })();
+
+  const handleSendOtp = async () => {
+    const emErr = validateEmail(email);
+    setFieldErrors(prev => ({ ...prev, email: emErr }));
+    if (emErr) return;
+
+    setError(null);
+    setNotice(null);
+    setSubmitting(true);
+    try {
+      await ApiClient.sendOtp(email.trim(), 'login');
+      setOtpSent(true);
+      setOtpCooldown(30);
+      setNotice(`6-digit OTP sent to ${email.trim()} (valid for 10 minutes).`);
+    } catch (err) {
+      setError(friendlyError(err, 'Could not send 6-digit OTP.'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setNotice(null);
 
+    const emErr = validateEmail(email);
     if (view === 'forgot') {
+      setFieldErrors({ email: emErr });
+      if (emErr) return;
       setSubmitting(true);
       try {
         await ApiClient.forgotPassword(email.trim());
@@ -118,10 +171,39 @@ function CompanyPortalAuthCard({
       return;
     }
 
+    if (signinMethod === 'otp') {
+      if (!otpSent) {
+        await handleSendOtp();
+        return;
+      }
+      if (!/^\d{6}$/.test(otpCode.trim())) {
+        setFieldErrors(prev => ({ ...prev, email: emErr, otp: 'Enter the 6-digit numeric OTP.' }));
+        return;
+      }
+      if (emErr) {
+        setFieldErrors(prev => ({ ...prev, email: emErr }));
+        return;
+      }
+      setSubmitting(true);
+      try {
+        await ApiClient.verifyOtp(email.trim(), otpCode.trim(), 'login');
+        await establishSession(email.trim(), undefined, portal.slug);
+        onAuthenticated();
+      } catch (err) {
+        setSubmitting(false);
+        setError(friendlyError(err, 'Invalid or expired 6-digit OTP.'));
+      }
+      return;
+    }
+
+    const pwErr = !password ? 'Password is required.' : password.length < 6 ? 'Password must be at least 6 characters.' : undefined;
+    setFieldErrors({ email: emErr, password: pwErr });
+    if (emErr || pwErr) return;
+
     setSubmitting(true);
     try {
-      await ApiClient.login(email, password);
-      await establishSession(email, undefined, portal.slug);
+      await ApiClient.login(email.trim(), password);
+      await establishSession(email.trim(), undefined, portal.slug);
       onAuthenticated();
     } catch (err) {
       setSubmitting(false);
@@ -285,7 +367,45 @@ function CompanyPortalAuthCard({
               </div>
             )}
 
-            <form onSubmit={onSubmit} className="mt-5 space-y-4">
+            <form onSubmit={onSubmit} className="mt-5 space-y-4" noValidate>
+              {view === 'signin' && (
+                <div className="grid grid-cols-2 rounded-xl border border-line bg-surface-2 p-1" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={signinMethod === 'password'}
+                    onClick={() => {
+                      setSigninMethod('password');
+                      setOtpSent(false);
+                      setFieldErrors({});
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    className={`rounded-lg py-1.5 text-xs font-semibold transition-all ${
+                      signinMethod === 'password' ? 'bg-surface text-fg shadow-xs' : 'text-muted hover:text-fg'
+                    }`}
+                  >
+                    Password
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={signinMethod === 'otp'}
+                    onClick={() => {
+                      setSigninMethod('otp');
+                      setFieldErrors({});
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    className={`rounded-lg py-1.5 text-xs font-semibold transition-all ${
+                      signinMethod === 'otp' ? 'bg-surface text-fg shadow-xs' : 'text-muted hover:text-fg'
+                    }`}
+                  >
+                    Email OTP (6-Digit)
+                  </button>
+                </div>
+              )}
+
               <div>
                 <label htmlFor="portal-email" className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-muted">
                   Company Email ID
@@ -295,17 +415,59 @@ function CompanyPortalAuthCard({
                   <input
                     id="portal-email"
                     type="email"
-                    required
                     autoComplete="email"
                     value={email}
-                    onChange={e => setEmail(e.target.value)}
+                    onChange={e => {
+                      setEmail(e.target.value);
+                      setFieldErrors(prev => ({ ...prev, email: undefined }));
+                    }}
+                    onBlur={() => {
+                      if (email.trim()) setFieldErrors(prev => ({ ...prev, email: validateEmail(email) }));
+                    }}
                     placeholder={portal.allowed_domains[0] ? `name@${portal.allowed_domains[0]}` : 'employee@company.com'}
                     className={`${inputClass} pl-9`}
                   />
                 </div>
+                {fieldErrors.email ? (
+                  <p className="mt-1 text-xs text-danger">{fieldErrors.email}</p>
+                ) : (
+                  domainMismatchHint && <p className="mt-1 text-xs text-warn">{domainMismatchHint}</p>
+                )}
               </div>
 
-              {view === 'signin' && (
+              {view === 'signin' && signinMethod === 'otp' && otpSent && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label htmlFor="portal-otp" className="text-xs font-semibold uppercase tracking-wide text-muted">
+                      6-Digit Email OTP
+                    </label>
+                    <button
+                      type="button"
+                      disabled={otpCooldown > 0 || submitting}
+                      onClick={() => void handleSendOtp()}
+                      className="text-xs font-medium text-muted underline underline-offset-2 hover:text-fg disabled:opacity-50"
+                    >
+                      {otpCooldown > 0 ? `Resend in ${otpCooldown}s` : 'Resend OTP'}
+                    </button>
+                  </div>
+                  <input
+                    id="portal-otp"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={otpCode}
+                    onChange={e => {
+                      setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      setFieldErrors(prev => ({ ...prev, otp: undefined }));
+                    }}
+                    placeholder="123456"
+                    className={`${inputClass} text-center font-mono text-lg tracking-[0.35em]`}
+                  />
+                  {fieldErrors.otp && <p className="mt-1 text-xs text-danger">{fieldErrors.otp}</p>}
+                </div>
+              )}
+
+              {view === 'signin' && signinMethod === 'password' && (
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
                     <label htmlFor="portal-pass" className="text-xs font-semibold uppercase tracking-wide text-muted">
@@ -315,6 +477,7 @@ function CompanyPortalAuthCard({
                       type="button"
                       onClick={() => {
                         setView('forgot');
+                        setFieldErrors({});
                         setError(null);
                         setNotice(null);
                       }}
@@ -328,10 +491,12 @@ function CompanyPortalAuthCard({
                     <input
                       id="portal-pass"
                       type={showPassword ? 'text' : 'password'}
-                      required
                       autoComplete="current-password"
                       value={password}
-                      onChange={e => setPassword(e.target.value)}
+                      onChange={e => {
+                        setPassword(e.target.value);
+                        setFieldErrors(prev => ({ ...prev, password: undefined }));
+                      }}
                       placeholder="Enter your password"
                       className={`${inputClass} pl-9 pr-11`}
                     />
@@ -344,16 +509,28 @@ function CompanyPortalAuthCard({
                       <Icon name={showPassword ? 'eyeOff' : 'eye'} className="size-4" />
                     </button>
                   </div>
+                  {fieldErrors.password && <p className="mt-1 text-xs text-danger">{fieldErrors.password}</p>}
                 </div>
               )}
 
               <Button type="submit" size="lg" className="w-full" disabled={submitting}>
                 {submitting && <Spinner />}
                 {view === 'signin' ? (
-                  <>
-                    <span>Sign in to {portal.company_name}</span>
-                    <Icon name="arrowRight" className="size-4" />
-                  </>
+                  signinMethod === 'otp' ? (
+                    otpSent ? (
+                      <>
+                        <span>Verify OTP &amp; Sign in</span>
+                        <Icon name="arrowRight" className="size-4" />
+                      </>
+                    ) : (
+                      <span>Send 6-Digit OTP to Email</span>
+                    )
+                  ) : (
+                    <>
+                      <span>Sign in to {portal.company_name}</span>
+                      <Icon name="arrowRight" className="size-4" />
+                    </>
+                  )
                 ) : (
                   <span>Send Reset Link</span>
                 )}

@@ -1014,6 +1014,28 @@ export class ApiClient {
     return res;
   }
 
+  static async sendOtp(email: string, purpose: 'login' | 'verify_email' = 'login'): Promise<{ message: string }> {
+    return this.request('/auth/send-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email, purpose }),
+    });
+  }
+
+  static async verifyOtp(
+    email: string,
+    otp: string,
+    purpose: 'login' | 'verify_email' = 'login',
+  ): Promise<{ access_token: string; token_type: string; expires_in: number }> {
+    const res = await this.request<{ access_token: string; token_type: string; expires_in: number }>('/auth/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email, otp, purpose }),
+    });
+    if (res.access_token) {
+      this.setToken(res.access_token);
+    }
+    return res;
+  }
+
   static async logout(): Promise<void> {
     try {
       await this.request('/auth/logout', { method: 'POST' });

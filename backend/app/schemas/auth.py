@@ -112,3 +112,14 @@ class UpdateProfileRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str = Field(min_length=8, max_length=128)
+
+
+class SendOtpRequest(BaseModel):
+    email: EmailStr
+    purpose: str = Field(default="login", description="login | verify_email")
+
+
+class VerifyOtpRequest(BaseModel):
+    email: EmailStr
+    otp: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+    purpose: str = Field(default="login", description="login | verify_email")

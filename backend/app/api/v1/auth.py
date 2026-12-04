@@ -15,9 +15,11 @@ from app.schemas.auth import (
     PortalAccessRequestResult,
     RegisterRequest,
     ResetPasswordRequest,
+    SendOtpRequest,
     TokenResponse,
     UserSummaryDTO,
     VerifyEmailRequest,
+    VerifyOtpRequest,
     WorkspaceSummaryDTO,
 )
 from app.schemas.common import MessageResponse
@@ -209,3 +211,27 @@ async def reset_password(req: ResetPasswordRequest, db: AsyncSession = Depends(g
     auth_service = AuthService(db)
     await auth_service.reset_password(req.token, req.new_password)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/send-otp", status_code=status.HTTP_202_ACCEPTED)
+async def send_otp(req: SendOtpRequest, db: AsyncSession = Depends(get_db)):
+    auth_service = AuthService(db)
+    await auth_service.send_email_otp(req.email, purpose=req.purpose)
+    return {"message": "If an account exists for that email, a 6-digit verification code has been sent."}
+
+
+@router.post("/verify-otp", response_model=TokenResponse)
+async def verify_otp(req: VerifyOtpRequest, response: Response, db: AsyncSession = Depends(get_db)):
+    auth_service = AuthService(db)
+    token_resp, refresh_token, _ = await auth_service.verify_email_otp(req.email, req.otp, purpose=req.purpose)
+
+    response.set_cookie(
+        key="docmind_refresh_token",
+        value=refresh_token,
+        httponly=True,
+        secure=(settings.APP_ENV == "production"),
+        samesite=("none" if settings.APP_ENV == "production" else "lax"),
+        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+        path="/api/v1/auth",
+    )
+    return token_resp

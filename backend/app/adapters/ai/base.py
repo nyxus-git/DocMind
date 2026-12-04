@@ -22,7 +22,7 @@ class LLMProvider(Protocol):
     ) -> LLMResult:
         ...
 
-    async def generate_stream(
+    def generate_stream(
         self,
         prompt: str,
         system_prompt: str = "",

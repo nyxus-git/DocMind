@@ -1,6 +1,6 @@
 import asyncio
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -71,6 +71,15 @@ class MockCompareLLMProvider(LLMProvider):
             model="gemini-3.8-flash",
             latency_ms=85
         )
+
+    async def generate_stream(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        max_tokens: int = 4000,
+        temperature: float = 0.2
+    ) -> AsyncIterator[str]:
+        yield "Mock comparative response"
 
 
 async def _run_test_compare_matrix_engine():

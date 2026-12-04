@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.entities import Document
@@ -113,7 +113,7 @@ class DocumentRepository:
         error_code: Optional[str] = None,
         error_message: Optional[str] = None
     ) -> None:
-        values = {
+        values: Dict[str, Any] = {
             "status": status,
             "updated_at": datetime.now(timezone.utc)
         }
