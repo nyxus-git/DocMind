@@ -19,6 +19,13 @@ class GeminiLLM(LLMProvider):
         self.model = model or settings.LLM_MODEL
         self.base_url = "https://generativelanguage.googleapis.com/v1beta"
 
+    def _candidate_models(self) -> List[str]:
+        models: List[str] = []
+        for m in [self.model, "gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]:
+            if m and m not in models:
+                models.append(m)
+        return models
+
     async def generate(
         self,
         prompt: str,
@@ -30,10 +37,7 @@ class GeminiLLM(LLMProvider):
         if not self.api_key:
             return self._mock_generate(prompt, response_schema)
 
-        candidate_models: List[str] = []
-        for m in [self.model, "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"]:
-            if m and m not in candidate_models:
-                candidate_models.append(m)
+        candidate_models = self._candidate_models()
 
         contents = [{"role": "user", "parts": [{"text": prompt}]}]
         generation_config: Dict[str, Any] = {
@@ -54,7 +58,7 @@ class GeminiLLM(LLMProvider):
         start_time = time.time()
         import re
 
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0)) as client:
             for model_name in candidate_models:
                 url = f"{self.base_url}/models/{model_name}:generateContent?key={self.api_key}"
                 try:
@@ -136,10 +140,7 @@ class GeminiLLM(LLMProvider):
                 yield chunk
             return
 
-        candidate_models: List[str] = []
-        for m in [self.model, "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"]:
-            if m and m not in candidate_models:
-                candidate_models.append(m)
+        candidate_models = self._candidate_models()
 
         payload: Dict[str, Any] = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -154,7 +155,7 @@ class GeminiLLM(LLMProvider):
         for model_name in candidate_models:
             url = f"{self.base_url}/models/{model_name}:streamGenerateContent?alt=sse&key={self.api_key}"
             try:
-                async with httpx.AsyncClient(timeout=60.0) as client:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=8.0)) as client:
                     async with client.stream("POST", url, json=payload) as resp:
                         if resp.status_code != 200:
                             logger.warning(f"Gemini stream error {resp.status_code} on {model_name}")

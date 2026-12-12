@@ -1,8 +1,17 @@
+import re
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import case, delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.entities import Document, DocumentChunk
+
+_SPARSE_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "what", "when",
+    "where", "which", "who", "whom", "whose", "why", "how", "does", "did",
+    "are", "was", "were", "can", "could", "should", "would", "must", "into",
+    "about", "according", "between", "under", "over", "pdf", "docx", "doc",
+    "file", "document", "documents", "happen", "happens", "stated",
+}
 
 
 class ChunkRepository:
@@ -80,13 +89,31 @@ class ChunkRepository:
                 # Fallback in environments without pgvector C extension (e.g. SQLite unit tests)
                 pass
 
-        # 2. Fetch sparse lexical candidates (top 20)
+        # 2. Fetch sparse lexical candidates (top 20) ordered by term-match count
         sparse_ranked: Dict[uuid.UUID, int] = {}
-        search_terms = [t for t in query_text.strip().split() if len(t) >= 3][:5]
+        raw_tokens = re.findall(r"[a-zA-Z0-9_.\-]{3,}", query_text.lower())
+        seen_terms: Set[str] = set()
+        search_terms: List[str] = []
+        for tok in raw_tokens:
+            cleaned = tok.strip(".-_")
+            if len(cleaned) < 3 or cleaned in _SPARSE_STOPWORDS or cleaned in seen_terms:
+                continue
+            seen_terms.add(cleaned)
+            search_terms.append(cleaned)
+            if len(search_terms) >= 8:
+                break
+
+        if not search_terms:
+            search_terms = [t.strip(".,?!:;()[]\"'") for t in query_text.strip().split() if len(t.strip(".,?!:;()[]\"'")) >= 3][:5]
 
         conditions = [DocumentChunk.content.ilike(f"%{query_text[:80]}%")]
         if search_terms:
             conditions.extend([DocumentChunk.content.ilike(f"%{term}%") for term in search_terms])
+
+        match_score_expr = sum(
+            (case((DocumentChunk.content.ilike(f"%{term}%"), 1), else_=0) for term in search_terms),
+            0,
+        ) if search_terms else 0
 
         lexical_query = (
             select(DocumentChunk, Document)
@@ -96,6 +123,7 @@ class ChunkRepository:
                 DocumentChunk.document_id.in_(document_ids),
                 or_(*conditions)
             )
+            .order_by(match_score_expr.desc() if search_terms else DocumentChunk.chunk_index.asc())
             .limit(20)
         )
         lexical_res = await self.db.execute(lexical_query)
@@ -123,7 +151,7 @@ class ChunkRepository:
         results: List[Tuple[DocumentChunk, Document, float]] = []
         seen_section_keys: Set[str] = set()
         doc_counts: Dict[uuid.UUID, int] = {}
-        max_per_doc = 3 if len(document_ids) > 1 else top_k
+        max_per_doc = max(4, top_k - 2) if len(document_ids) > 1 else top_k
 
         for cid, score in rrf_scores:
             chunk, doc = chunks_by_id[cid]

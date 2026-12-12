@@ -1,5 +1,8 @@
+import json
 import logging
-from typing import List, Optional
+import subprocess
+import sys
+from typing import Dict, List, Optional
 import fitz  # PyMuPDF
 from app.core.config import settings
 from app.core.exceptions import DocMindException
@@ -12,6 +15,49 @@ logger = logging.getLogger("docmind.ingestion.pdf")
 
 # Minimum non-whitespace characters to consider a page having valid digital text
 DIGITAL_TEXT_THRESHOLD = 30
+
+_TABLE_SUBPROCESS_SCRIPT = """
+import json, sys, fitz
+data = sys.stdin.buffer.read()
+doc = fitz.open(stream=data, filetype="pdf")
+out = {}
+for idx in range(len(doc)):
+    tf = doc[idx].find_tables()
+    if tf and tf.tables:
+        page_tables = []
+        for tab in tf.tables:
+            raw_rows = tab.extract()
+            if raw_rows:
+                lines = []
+                header = [c.strip() if c else f"Col {i+1}" for i, c in enumerate(raw_rows[0])]
+                lines.append(" | ".join(header))
+                lines.append(" | ".join(["---"] * len(header)))
+                for row in raw_rows[1:]:
+                    lines.append(" | ".join(c.strip() if c else "" for c in row))
+                page_tables.append("\\n".join(lines))
+        if page_tables:
+            out[str(idx + 1)] = page_tables
+doc.close()
+sys.stdout.write(json.dumps(out))
+"""
+
+
+def _extract_tables_by_page(data: bytes) -> Dict[int, List[str]]:
+    """Run PyMuPDF table detection in a throwaway subprocess so C-level MuPDF crashes cannot kill the worker."""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _TABLE_SUBPROCESS_SCRIPT],
+            input=data,
+            capture_output=True,
+            timeout=25,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            raw = json.loads(proc.stdout.decode("utf-8"))
+            return {int(k): v for k, v in raw.items()}
+        logger.debug(f"Isolated PDF table detection exited with code {proc.returncode}; continuing with text extraction.")
+    except Exception as te:
+        logger.debug(f"Isolated PDF table detection skipped: {te}")
+    return {}
 
 
 def parse_pdf(data: bytes, max_pages: Optional[int] = None) -> ParsedDocument:
@@ -45,6 +91,8 @@ def parse_pdf(data: bytes, max_pages: Optional[int] = None) -> ParsedDocument:
             detail=f"PDF has {page_count} pages, which exceeds your plan limit of {effective_max_pages} pages."
         )
 
+    tables_by_page = _extract_tables_by_page(data)
+
     blocks: List[ExtractedBlock] = []
     total_chars = 0
     pages_needing_ocr = 0
@@ -60,34 +108,18 @@ def parse_pdf(data: bytes, max_pages: Optional[int] = None) -> ParsedDocument:
 
         page_blocks: List[ExtractedBlock] = []
 
-        # 2. Table extraction (PyMuPDF find_tables)
-        try:
-            tab_finder = page.find_tables()
-            if tab_finder and tab_finder.tables:
-                for t_idx, tab in enumerate(tab_finder.tables, 1):
-                    raw_rows = tab.extract()
-                    if raw_rows:
-                        table_lines = []
-                        header = [c.strip() if c else f"Col {i+1}" for i, c in enumerate(raw_rows[0])]
-                        table_lines.append(" | ".join(header))
-                        table_lines.append(" | ".join(["---"] * len(header)))
-                        for row in raw_rows[1:]:
-                            row_vals = [c.strip() if c else "" for c in row]
-                            table_lines.append(" | ".join(row_vals))
-
-                        table_text = "\n".join(table_lines)
-                        page_blocks.append(
-                            ExtractedBlock(
-                                text=table_text,
-                                page_number=page_num,
-                                section_path=f"Page {page_num} > Table {t_idx}",
-                                is_heading=False,
-                                char_count=len(table_text)
-                            )
-                        )
-                        total_chars += len(table_text)
-        except Exception as te:
-            logger.debug(f"Table detection skipped for page {page_num}: {te}")
+        # 2. Table extraction (isolated from MuPDF segfaults)
+        for t_idx, table_text in enumerate(tables_by_page.get(page_num, []), 1):
+            page_blocks.append(
+                ExtractedBlock(
+                    text=table_text,
+                    page_number=page_num,
+                    section_path=f"Page {page_num} > Table {t_idx}",
+                    is_heading=False,
+                    char_count=len(table_text)
+                )
+            )
+            total_chars += len(table_text)
 
         # 3. Add digital text if sufficient
         if non_space_count >= DIGITAL_TEXT_THRESHOLD:

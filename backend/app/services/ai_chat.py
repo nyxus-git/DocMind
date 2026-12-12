@@ -165,7 +165,7 @@ class ChatService:
             document_ids=active_doc_ids,
             query_embedding=query_vector,
             query_text=content,
-            top_k=6,
+            top_k=8,
             rrf_k=60
         )
 
@@ -346,7 +346,10 @@ class ChatService:
                             "excerpt": chunk.content[:280]
                         })
 
-            if not is_insufficient and raw_answer:
+            if is_insufficient:
+                validated_citations = []
+                citations_to_persist = []
+            elif raw_answer:
                 # Strip hallucinated citations not present in the verified evidence bundle (PRD Section 16)
                 def strip_invalid_tags(match: re.Match) -> str:
                     tag = match.group(1)
@@ -477,7 +480,7 @@ class ChatService:
         query_vector = await self.embedding.embed_query(content)
         retrieved_items = await self.chunk_repo.hybrid_search(
             workspace_id=workspace_id, document_ids=active_doc_ids,
-            query_embedding=query_vector, query_text=content, top_k=6, rrf_k=60
+            query_embedding=query_vector, query_text=content, top_k=8, rrf_k=60
         )
         clean_lower = content.strip().lower()
         is_summary_query = any(
