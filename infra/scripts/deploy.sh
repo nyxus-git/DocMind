@@ -88,11 +88,7 @@ fi
 
 # Apply idempotent database migrations using the new image before switching traffic
 echo "[INFO] Executing database migrations..."
-if [ "${LOCAL_BUILD}" = true ]; then
-    docker compose -f "${COMPOSE_FILE}" run --rm api python -m app.db.migrate
-else
-    docker compose -f "${COMPOSE_FILE}" run --rm --no-build api python -m app.db.migrate
-fi
+docker compose -f "${COMPOSE_FILE}" run --rm --no-deps api python -m app.db.migrate
 
 # Restart services cleanly (include caddy only when defined in the selected compose file)
 SERVICES_TO_START=("api" "worker")
