@@ -1,5 +1,6 @@
 services:
   api:
+    image: ${DOCMIND_BACKEND_IMAGE:-ghcr.io/nyxus-git/docmind-backend}:${IMAGE_TAG:-latest}
     build:
       context: ../backend
       dockerfile: Dockerfile
@@ -8,11 +9,11 @@ services:
       - "127.0.0.1:8001:8000"
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
     env_file:
-      - ../backend/.env
+      - ../.env
     environment:
       - APP_ENV=production
-      - DATABASE_URL=postgresql+asyncpg://docmind:docmind_prod_db_pass@postgres:5432/docmind
-      - SYNC_DATABASE_URL=postgresql+psycopg2://docmind:docmind_prod_db_pass@postgres:5432/docmind
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-docmind}:${POSTGRES_PASSWORD:-docmind_prod_db_pass}@postgres:5432/${POSTGRES_DB:-docmind}
+      - SYNC_DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-docmind}:${POSTGRES_PASSWORD:-docmind_prod_db_pass}@postgres:5432/${POSTGRES_DB:-docmind}
     networks:
       - docmind-net
     healthcheck:
@@ -26,17 +27,18 @@ services:
         condition: service_healthy
 
   worker:
+    image: ${DOCMIND_BACKEND_IMAGE:-ghcr.io/nyxus-git/docmind-backend}:${IMAGE_TAG:-latest}
     build:
       context: ../backend
       dockerfile: Dockerfile
     restart: always
     command: ["python", "-m", "app.workers.runner"]
     env_file:
-      - ../backend/.env
+      - ../.env
     environment:
       - APP_ENV=production
-      - DATABASE_URL=postgresql+asyncpg://docmind:docmind_prod_db_pass@postgres:5432/docmind
-      - SYNC_DATABASE_URL=postgresql+psycopg2://docmind:docmind_prod_db_pass@postgres:5432/docmind
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-docmind}:${POSTGRES_PASSWORD:-docmind_prod_db_pass}@postgres:5432/${POSTGRES_DB:-docmind}
+      - SYNC_DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-docmind}:${POSTGRES_PASSWORD:-docmind_prod_db_pass}@postgres:5432/${POSTGRES_DB:-docmind}
     networks:
       - docmind-net
     depends_on:
@@ -47,16 +49,16 @@ services:
     image: pgvector/pgvector:pg16
     restart: always
     environment:
-      POSTGRES_DB: docmind
-      POSTGRES_USER: docmind
-      POSTGRES_PASSWORD: docmind_prod_db_pass
+      POSTGRES_DB: ${POSTGRES_DB:-docmind}
+      POSTGRES_USER: ${POSTGRES_USER:-docmind}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-docmind_prod_db_pass}
     volumes:
       - docmind_pgdata:/var/lib/postgresql/data
       - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     networks:
       - docmind-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U docmind -d docmind"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-docmind} -d ${POSTGRES_DB:-docmind}"]
       interval: 10s
       timeout: 5s
       retries: 5

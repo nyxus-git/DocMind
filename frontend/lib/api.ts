@@ -1147,6 +1147,10 @@ export class ApiClient {
     return this.request(`/documents/${document_id}/retry`, { method: 'POST' });
   }
 
+  static async reindexDocument(document_id: string): Promise<{ document_id: string; status: string; job_id: string }> {
+    return this.request(`/documents/${document_id}/reindex`, { method: 'POST' });
+  }
+
   static async getDocumentSummary(document_id: string): Promise<DocumentSummaryResponse> {
     return this.request<DocumentSummaryResponse>(`/documents/${document_id}/summary`);
   }

@@ -1,86 +1,71 @@
 # DocMind Production CI/CD & Bluehost Server Setup Guide
 
-This guide explains how to set up the automated **Docker CI/CD pipeline** on your **Bluehost VPS server** and **GitHub Actions** before merging `feat/docker-cicd-v1` into `main`.
+This guide explains how **DocMind** builds its Docker image on **GitHub Actions**, stores it in **GitHub Container Registry (`ghcr.io`)**, and **automatically deploys + restarts** on your **Bluehost VPS** whenever you push or merge to `main`—with zero manual SSH restarts required.
 
 ---
 
 ## 1. Architecture Overview
 
 ```
-                               ┌────────────────────────────────┐
-                               │  Git Push to 'main' on GitHub  │
-                               └───────────────┬────────────────┘
-                                               │
-                       ┌───────────────────────┴───────────────────────┐
-                       ▼                                               ▼
-         ┌───────────────────────────┐                   ┌───────────────────────────┐
-         │   Job 1: Backend Checks   │                   │  Job 2: Frontend Checks   │
-         │  • Pyright Type Checking  │                   │  • Next.js Static Export  │
-         │  • Pytest with pgvector   │                   │    Verification Build     │
-         └─────────────┬─────────────┘                   └─────────────┬─────────────┘
-                       │                                               │
-                       └───────────────────────┬───────────────────────┘
-                                               │ Both Jobs Pass
-                                               ▼
-                               ┌───────────────────────────────┐
-                               │     Job 3: Deploy Backend     │
-                               │   (via SSH to Bluehost VPS)   │
-                               └───────────────┬───────────────┘
-                                               │
-                       ┌───────────────────────┴───────────────────────┐
-                       ▼                                               ▼
-        ┌───────────────────────────────┐               ┌───────────────────────────────┐
-        │       Bluehost VPS Host       │               │        Vercel Edge CDN        │
-        │  1. `git pull origin main`    │               │  • Native Vercel Git Hook     │
-        │  2. `infra/scripts/deploy.sh` │               │  • Deploys Next.js Frontend   │
-        │  3. Docker Compose build API  │               │  • Connects to Bluehost API   │
-        │  4. `app.db.migrate` applied  │               │    via NEXT_PUBLIC_API_URL    │
-        │  5. Health Probe verified     │               └───────────────────────────────┘
-        └───────────────────────────────┘
+                               ┌─────────────────────────────────────────┐
+                               │       Git Push / Merge to 'main'        │
+                               └────────────────────┬────────────────────┘
+                                                    │
+                        ┌───────────────────────────┴───────────────────────────┐
+                        ▼                                                       ▼
+          ┌───────────────────────────┐                           ┌───────────────────────────┐
+          │   Job 1: Backend Checks   │                           │  Job 2: Frontend Checks   │
+          │  • Pyright (0 errors)     │                           │  • ESLint                 │
+          │  • Pytest + pgvector:pg16 │                           │  • Next.js Static Export  │
+          └─────────────┬─────────────┘                           └─────────────┬─────────────┘
+                        │                                                       │
+                        └───────────────────────────┬───────────────────────────┘
+                                                    │ Both Pass
+                                                    ▼
+                               ┌─────────────────────────────────────────┐
+                               │   Job 3: Build & Push Docker Image      │
+                               │  • Builds backend/Dockerfile in CI      │
+                               │  • Pushes to ghcr.io/<owner>/docmind-backend
+                               │  • Tags :sha-<7char> and :latest        │
+                               └────────────────────┬────────────────────┘
+                                                    │
+                        ┌───────────────────────────┴───────────────────────────┐
+                        ▼                                                       ▼
+         ┌─────────────────────────────────────────┐           ┌───────────────────────────┐
+         │   Job 4: Deploy to Bluehost VPS (SSH)   │           │     Vercel / CF Pages     │
+         │  1. git fetch & reset --hard origin/main│           │  • Auto-deploys static    │
+         │  2. docker login ghcr.io + compose pull │           │    Next.js frontend       │
+         │  3. python -m app.db.migrate            │           └───────────────────────────┘
+         │  4. docker compose up -d --no-build     │
+         │  5. Probe /health/ready & auto-rollback │
+         └─────────────────────────────────────────┘
 ```
+
+> **Why no manual server restart?** Once configured, pushing to `main` automatically runs CI tests, builds the Docker image on GitHub, pulls the pre-built image onto Bluehost, migrates Postgres, restarts `api`/`worker` (and `caddy`), and verifies `/health/ready`—rolling back automatically if anything fails.
 
 ---
 
-## 2. Server Setup Checklist (Do This on Bluehost BEFORE Merging to Main)
+## 2. One-Time Bluehost VPS Setup
 
-### Step 1: Connect to Your Bluehost Server
-From your local terminal, SSH into your Bluehost VPS:
-```bash
-ssh username@your-bluehost-ip
-```
-
-### Step 2: Verify Docker and Docker Compose
-Run the following on your server to verify Docker is running:
+### Step 1: Verify Docker & Git Directory on Bluehost
 ```bash
 docker --version
 docker compose version
 ```
-> **If not installed**, install them via standard Ubuntu packages:
-> ```bash
-> sudo apt-get update
-> sudo apt-get install -y docker.io docker-compose-v2
-> sudo usermod -aG docker $USER
-> newgrp docker
-> ```
-
-### Step 3: Set Up the Application Directory
-Ensure your repository is cloned into the target directory (e.g. `/var/www/docmind` or `/home/youruser/DocMind`):
+Make sure your SSH deploy user can run Docker without `sudo`:
 ```bash
-# If not yet cloned:
+sudo usermod -aG docker $USER
+```
+Clone the repo once (if not already present):
+```bash
 sudo mkdir -p /var/www/docmind
 sudo chown -R $USER:$USER /var/www/docmind
-git clone https://github.com/rohanmane/DocMind.git /var/www/docmind
-
+git clone https://github.com/nyxus-git/DocMind.git /var/www/docmind
 cd /var/www/docmind
 git checkout main
 ```
 
-### Step 4: Configure the Production `.env` File
-In `/var/www/docmind`, create or verify your production `.env` file:
-```bash
-nano /var/www/docmind/.env
-```
-Ensure it contains all required production secrets:
+### Step 2: Configure `.env` on Bluehost (`/var/www/docmind/.env`)
 ```ini
 APP_ENV=production
 POSTGRES_DB=docmind
@@ -88,155 +73,75 @@ POSTGRES_USER=docmind
 POSTGRES_PASSWORD=your_strong_db_password
 APP_SECRET_KEY=your_at_least_32_characters_random_secret_key!
 
+# Google Gemini APIs
+GOOGLE_API_KEY=your_gemini_api_key
+LLM_PROVIDER=google
+LLM_MODEL=gemini-3.1-flash-lite
+EMBEDDING_PROVIDER=google
+EMBEDDING_MODEL=gemini-embedding-001
+EMBEDDING_DIMENSION=768
+
 # Cloudflare R2 / S3 Storage
 R2_ACCOUNT_ID=your_cloudflare_account_id
 R2_ACCESS_KEY_ID=your_r2_access_key
 R2_SECRET_ACCESS_KEY=your_r2_secret_key
 R2_BUCKET=docmind-private
 
-# Gemini AI API Key
-GOOGLE_API_KEY=your_gemini_api_key
-
 # Public URLs & CORS
 PUBLIC_APP_URL=https://docmind.rohanmane.dev
 API_BASE_URL=https://api.docmind.rohanmane.dev
 CORS_ALLOWED_ORIGINS=["https://docmind.rohanmane.dev","http://localhost:3000"]
-
-# Domain for Caddy reverse proxy SSL
 API_DOMAIN=api.docmind.rohanmane.dev
-
-# SMTP Email Settings (optional)
-EMAIL_ENABLED=true
-SMTP_HOST=smtp.gmail.com
-SMTP_PORT=587
-SMTP_USERNAME=your_email@gmail.com
-SMTP_PASSWORD=your_app_password
-SMTP_FROM_EMAIL=your_email@gmail.com
-SMTP_FROM_NAME=DocMind Support
-SMTP_USE_TLS=true
 ```
 
-### Step 5: Generate a Dedicated SSH Deploy Key
-Generate a dedicated SSH key pair on your Bluehost server for GitHub Actions to use:
+### Step 3: Add GitHub Actions SSH Deploy Key
+On Bluehost:
 ```bash
 ssh-keygen -t ed25519 -C "github-actions-docmind" -f ~/.ssh/github_actions_deploy -N ""
-```
-This generates two files in `~/.ssh/`:
-- `github_actions_deploy` (Private Key — goes into GitHub Secrets)
-- `github_actions_deploy.pub` (Public Key — goes into `authorized_keys`)
-
-Append the public key to `authorized_keys`:
-```bash
 cat ~/.ssh/github_actions_deploy.pub >> ~/.ssh/authorized_keys
-chmod 700 ~/.ssh
-chmod 600 ~/.ssh/authorized_keys
-```
-
-Display the private key so you can copy it to GitHub:
-```bash
+chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys
 cat ~/.ssh/github_actions_deploy
 ```
-*(Copy the entire output starting with `-----BEGIN OPENSSH PRIVATE KEY-----` and ending with `-----END OPENSSH PRIVATE KEY-----`)*
 
 ---
 
-## 3. GitHub Secrets Setup (In Your GitHub Repository)
+## 3. GitHub Secrets & Variables
 
-Go to your repository on GitHub:
-**Settings → Secrets and variables → Actions → New repository secret**
+In **GitHub Repository → Settings → Secrets and variables → Actions**:
 
-Add the following 5 secrets:
+| Kind | Name | Example / Notes |
+|---|---|---|
+| Secret | `BLUEHOST_HOST` | Bluehost public IP or hostname |
+| Secret | `BLUEHOST_USER` | SSH username (e.g. `root` or `rohan`) |
+| Secret | `BLUEHOST_SSH_KEY` | Private key generated above (`-----BEGIN OPENSSH PRIVATE KEY----- ...`) |
+| Secret | `BLUEHOST_PORT` | `22` (or custom SSH port) |
+| Secret | `BLUEHOST_APP_DIR` | `/var/www/docmind` |
+| Variable *(optional)* | `BLUEHOST_COMPOSE_FILE` | Defaults to `infra/compose.yaml` (Caddy). Set to `infra/compose.bluehost.yaml` if using host Nginx on port `8001`. |
 
-| Secret Name | Value Example | Description |
-| :--- | :--- | :--- |
-| `BLUEHOST_HOST` | `162.241.x.x` or `docmind.rohanmane.dev` | Your Bluehost VPS public IP address or hostname. |
-| `BLUEHOST_USER` | `root` or `rohan` | The SSH username you use to log in to Bluehost. |
-| `BLUEHOST_SSH_KEY` | *(Paste private key from Step 5)* | The raw private key generated for GitHub Actions. |
-| `BLUEHOST_PORT` | `22` | SSH port (defaults to 22 unless custom). |
-| `BLUEHOST_APP_DIR` | `/var/www/docmind` | Absolute path where the repo is cloned on Bluehost. |
-
----
-
-## 4. Test Local Deployment Once on Bluehost
-
-Before testing automated CI/CD from GitHub, run the deploy script once directly on your Bluehost server to ensure everything builds and starts smoothly:
-
-```bash
-cd /var/www/docmind
-chmod +x infra/scripts/deploy.sh
-bash infra/scripts/deploy.sh
-```
-
-**Expected output:**
-```
-[INFO] Ensuring Postgres database service is running...
-[INFO] Building backend & worker Docker containers...
-[INFO] Executing database schema migrations...
-[INFO] Launching API, Worker, and Caddy services...
-[INFO] Awaiting service readiness (http://127.0.0.1:8000/health/ready)...
-[SUCCESS] Health check passed (HTTP 200). DocMind is ready!
-[INFO] Pruning dangling Docker images to reclaim disk space...
-[SUCCESS] DocMind deployed and passing all readiness probes.
-```
+*(Note: `GITHUB_TOKEN` is automatic—you do not need a separate Docker Hub password to push/pull from `ghcr.io` during GitHub Actions deploys.)*
 
 ---
 
-## 5. How It Works Under the Hood
+## 4. Optional Pull-Mode Auto-Sync (Zero Inbound SSH Needed)
 
-### The Automated Flow:
-1. **Developer pushes to `main`**:
-   - GitHub Actions runner spins up an ephemeral Ubuntu VM.
-   - It runs `pgvector:pg16` in a background service container.
-   - Runs strict `pyright backend/` (0 errors required) and `pytest backend/tests/` (all tests must pass).
-   - Runs `npm run build` for the frontend static export.
-2. **Triggering Deployment**:
-   - If tests fail, the workflow immediately halts and alerts you. The server is **never touched**.
-   - If tests pass, the `deploy-backend` job opens an encrypted SSH tunnel to your Bluehost VPS.
-3. **Execution on Bluehost**:
-   - Pulls the newest code with `git reset --hard origin/main`.
-   - Executes `infra/scripts/deploy.sh`.
-   - Docker Compose rebuilds the FastAPI container and background worker container.
-   - Executes `python -m app.db.migrate` inside the container to apply any new database schema alterations and seeds.
-   - Starts Caddy reverse proxy on port 80/443 (automatic SSL certificate issuance via Let's Encrypt).
-   - Probes `http://127.0.0.1:8000/health/ready` every 3 seconds up to 12 times.
-   - If healthy, prunes old unused container images to save disk space.
-4. **Frontend on Vercel**:
-   - Concurrently, Vercel detects the push to `main` and updates the edge CDN in ~30 seconds.
+If Bluehost blocks GitHub Actions inbound SSH or you also want the server to self-update on a timer:
 
----
-
-## 6. Is This How Professional Companies Do It?
-
-### **Yes. This pattern is called GitOps / Automated CD Pipeline.**
-
-Here is how modern SaaS companies operate across stages:
-
-#### **Stage 1: Seed to Series A ($0 - $5M ARR) — *Where DocMind is now***
-- **Frontend:** Vercel / Netlify / Cloudflare Pages.
-- **Backend:** Single or Dual VPS (Bluehost, DigitalOcean, Hetzner, or AWS EC2) running **Docker Compose**.
-- **Orchestration:** GitHub Actions via SSH deployment keys.
-- **Why companies love this:** It costs \$20–\$80/month instead of \$2,000/month on AWS Kubernetes, requires zero dedicated DevOps engineers, and can easily support **50,000+ daily active users**.
-
-#### **Stage 2: Series B & Beyond ($10M+ ARR)**
-- As companies grow to hundreds of developers and millions of users, they transition from single-node Docker Compose to multi-node clusters:
-  - **AWS ECS (Fargate)** or **Kubernetes (EKS)**
-  - Managed RDS PostgreSQL + Aurora Multi-AZ
-- **Crucial Takeaway:** The Dockerfile, the environment variable patterns, the GitHub Actions testing jobs, and the database migration scripts you built here are **100% identical** to what is used in Kubernetes. The knowledge and configuration directly transfer.
-
----
-
-## 7. How to Push and Trigger the Pipeline
-
-1. **Commit and push this branch**:
+1. Generate a GitHub Personal Access Token (classic `read:packages` only, or make the GHCR package public) and add `GHCR_USER` + `GHCR_TOKEN` to `/var/www/docmind/.env`.
+2. Install the systemd timer once on Bluehost:
    ```bash
-   git add .
-   git commit -m "feat: complete production Docker CI/CD pipeline with Bluehost deployment"
-   git push origin feat/docker-cicd-v1
+   sudo cp /var/www/docmind/infra/systemd/docmind-autosync.service /etc/systemd/system/
+   sudo cp /var/www/docmind/infra/systemd/docmind-autosync.timer /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now docmind-autosync.timer
    ```
-2. **Open a Pull Request on GitHub**:
-   - `feat/docker-cicd-v1` → `main`.
-   - Watch GitHub Actions run `backend-checks` and `frontend-checks`.
-3. **Merge the PR into `main`**:
-   - The moment you click **Merge**, the `deploy-backend` job triggers.
-   - GitHub Actions logs will show the live deployment to your Bluehost server!
+   Every 2 minutes, `infra/scripts/auto-sync.sh` checks `origin/main` and the `ghcr.io` image digest, and runs `infra/scripts/deploy.sh` automatically whenever a new build arrives.
 
+---
+
+## 5. Verifying Live Production Version After Push
+
+Once a push to `main` finishes in GitHub Actions, verify the running container SHA without SSHing in:
+```bash
+curl -s https://api.docmind.rohanmane.dev/health/ready
+```
+The JSON response includes `"git_sha"`, `"build_timestamp"`, `"database": "connected"`, `"queued_jobs"`, `"running_jobs"`, and `"failed_jobs"`.

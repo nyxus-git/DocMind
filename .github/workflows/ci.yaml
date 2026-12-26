@@ -5,6 +5,19 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy_after_build:
+        description: "Deploy built GHCR image to Bluehost VPS"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME_SUFFIX: docmind-backend
 
 jobs:
   # ─── 1. BACKEND TYPE CHECK & TESTS ──────────────────────────────────────────
@@ -58,7 +71,7 @@ jobs:
         run: |
           npx pyright backend/
 
-      - name: Run Backend Unit & Integration Tests
+      - name: Run Backend Unit & Security Tests
         env:
           DATABASE_URL: postgresql+asyncpg://docmind:testpassword@localhost:5432/docmind_test
           SYNC_DATABASE_URL: postgresql+psycopg2://docmind:testpassword@localhost:5432/docmind_test
@@ -66,9 +79,9 @@ jobs:
         run: |
           PYTHONPATH=backend pytest -v backend/tests/
 
-  # ─── 2. FRONTEND BUILD VERIFICATION (FOR VERCEL) ─────────────────────────────
+  # ─── 2. FRONTEND BUILD VERIFICATION ─────────────────────────────────────────
   frontend-checks:
-    name: Frontend Typecheck & Build
+    name: Frontend Lint, Typecheck & Build
     runs-on: ubuntu-latest
 
     steps:
@@ -87,38 +100,110 @@ jobs:
           cd frontend
           npm ci
 
+      - name: Run ESLint
+        run: |
+          cd frontend
+          npm run lint
+
       - name: Run Static Export Build
         run: |
           cd frontend
           npm run build
 
-  # ─── 3. CONTINUOUS DEPLOYMENT TO BLUEHOST VPS ────────────────────────────────
-  deploy-backend:
-    name: Deploy Backend to Bluehost VPS
+  # ─── 3. BUILD & PUSH DOCKER IMAGE TO GITHUB CONTAINER REGISTRY (GHCR) ──────
+  build-and-push:
+    name: Build & Push Backend Image to GHCR
     needs: [backend-checks, frontend-checks]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    outputs:
+      image_repo: ${{ steps.vars.outputs.image_repo }}
+      image_tag: ${{ steps.vars.outputs.image_tag }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Compute Lowercase GHCR Image Reference
+        id: vars
+        run: |
+          OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUILD_TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          echo "image_repo=ghcr.io/${OWNER_LC}/${{ env.IMAGE_NAME_SUFFIX }}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_ts=${BUILD_TS}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Backend Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.vars.outputs.image_repo }}:${{ steps.vars.outputs.image_tag }}
+            ${{ steps.vars.outputs.image_repo }}:latest
+          build-args: |
+            APP_GIT_SHA=${{ github.sha }}
+            BUILD_TIMESTAMP=${{ steps.vars.outputs.build_ts }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ─── 4. PULL IMAGE & AUTO-DEPLOY ON BLUEHOST VPS ────────────────────────────
+  deploy-backend:
+    name: Pull GHCR Image & Deploy to Bluehost
+    needs: [build-and-push]
+    if: |
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy_after_build))
     runs-on: ubuntu-latest
 
     steps:
-      - name: Deploy via SSH to Bluehost
+      - name: Verify Deployment Secrets Are Configured
+        env:
+          CHECK_HOST: ${{ secrets.BLUEHOST_HOST }}
+          CHECK_USER: ${{ secrets.BLUEHOST_USER }}
+          CHECK_KEY: ${{ secrets.BLUEHOST_SSH_KEY }}
+        run: |
+          if [ -z "$CHECK_HOST" ] || [ -z "$CHECK_USER" ] || [ -z "$CHECK_KEY" ]; then
+            echo "::error::Missing BLUEHOST_HOST, BLUEHOST_USER, or BLUEHOST_SSH_KEY in GitHub repository Secrets."
+            exit 1
+          fi
+
+      - name: Pull Latest Config, Pull GHCR Image & Restart Bluehost Stack
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          DOCMIND_BACKEND_IMAGE: ${{ needs.build-and-push.outputs.image_repo }}
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+          COMPOSE_FILE: ${{ vars.BLUEHOST_COMPOSE_FILE || 'infra/compose.yaml' }}
         with:
           host: ${{ secrets.BLUEHOST_HOST }}
           username: ${{ secrets.BLUEHOST_USER }}
           key: ${{ secrets.BLUEHOST_SSH_KEY }}
           port: ${{ secrets.BLUEHOST_PORT || 22 }}
+          envs: GHCR_TOKEN,GHCR_USER,DOCMIND_BACKEND_IMAGE,IMAGE_TAG,COMPOSE_FILE
           script_stop: true
           script: |
             APP_DIR="${{ secrets.BLUEHOST_APP_DIR || '/var/www/docmind' }}"
-            echo "[INFO] Navigating to application directory: ${APP_DIR}"
+            echo "[INFO] Deploying ${DOCMIND_BACKEND_IMAGE}:${IMAGE_TAG} into ${APP_DIR} using ${COMPOSE_FILE}..."
             if [ ! -d "${APP_DIR}" ]; then
               echo "[ERROR] Application directory ${APP_DIR} does not exist on Bluehost!"
               exit 1
             fi
             cd "${APP_DIR}"
-            echo "[INFO] Fetching latest commit from main..."
             git fetch origin main
             git reset --hard origin/main
-            chmod +x infra/scripts/deploy.sh
+            chmod +x infra/scripts/deploy.sh infra/scripts/auto-sync.sh
             bash infra/scripts/deploy.sh
-

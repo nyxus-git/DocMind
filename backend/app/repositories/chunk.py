@@ -110,12 +110,7 @@ class ChunkRepository:
         if search_terms:
             conditions.extend([DocumentChunk.content.ilike(f"%{term}%") for term in search_terms])
 
-        match_score_expr = sum(
-            (case((DocumentChunk.content.ilike(f"%{term}%"), 1), else_=0) for term in search_terms),
-            0,
-        ) if search_terms else 0
-
-        lexical_query = (
+        lexical_stmt = (
             select(DocumentChunk, Document)
             .join(Document, DocumentChunk.document_id == Document.id)
             .where(
@@ -123,9 +118,15 @@ class ChunkRepository:
                 DocumentChunk.document_id.in_(document_ids),
                 or_(*conditions)
             )
-            .order_by(match_score_expr.desc() if search_terms else DocumentChunk.chunk_index.asc())
-            .limit(20)
         )
+        if search_terms:
+            match_terms = [case((DocumentChunk.content.ilike(f"%{term}%"), 1), else_=0) for term in search_terms]
+            match_score_expr = match_terms[0]
+            for expr in match_terms[1:]:
+                match_score_expr = match_score_expr + expr
+            lexical_query = lexical_stmt.order_by(match_score_expr.desc()).limit(20)
+        else:
+            lexical_query = lexical_stmt.order_by(DocumentChunk.chunk_index.asc()).limit(20)
         lexical_res = await self.db.execute(lexical_query)
         for rank, (chunk, doc) in enumerate(lexical_res.all()):
             sparse_ranked[chunk.id] = rank + 1

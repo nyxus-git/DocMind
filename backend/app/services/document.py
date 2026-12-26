@@ -281,20 +281,11 @@ class DocumentService:
                 count += 1
         return count
 
-    async def get_download_url(
-        self,
-        workspace_id: uuid.UUID,
-        document_id: uuid.UUID,
-        allowed_space_ids: Optional[Set[uuid.UUID]] = None,
-    ) -> str:
-        doc = await self.doc_repo.get_by_id(workspace_id, document_id, allowed_space_ids=allowed_space_ids)
-        if not doc:
-            raise EntityNotFoundException("Document", document_id)
-
+    async def _ensure_storage_object(self, doc: Document) -> str:
+        """Verifies the original binary exists in object storage (self-healing LocalStorage->R2 if needed)."""
         safe_mime = resolve_safe_inline_mime(doc.filename, doc.mime_type)
         head = await self.storage.head_object(doc.object_key)
 
-        # Self-heal if running with R2 and binary still resides in LocalStorage from earlier upload
         if not head and isinstance(self.storage, R2Storage):
             local_fallback = LocalStorage()
             if await local_fallback.head_object(doc.object_key):
@@ -309,6 +300,19 @@ class DocumentService:
                 title="Original File Unavailable",
                 detail=f"The original binary for '{doc.filename}' is not stored in cloud storage. Use the extracted text reader or re-upload the document.",
             )
+        return safe_mime
+
+    async def get_download_url(
+        self,
+        workspace_id: uuid.UUID,
+        document_id: uuid.UUID,
+        allowed_space_ids: Optional[Set[uuid.UUID]] = None,
+    ) -> str:
+        doc = await self.doc_repo.get_by_id(workspace_id, document_id, allowed_space_ids=allowed_space_ids)
+        if not doc:
+            raise EntityNotFoundException("Document", document_id)
+
+        safe_mime = await self._ensure_storage_object(doc)
 
         return await self.storage.create_download_url(
             doc.object_key,
@@ -358,6 +362,32 @@ class DocumentService:
             ],
         )
 
+    async def _enqueue_reprocess_job(
+        self,
+        workspace_id: uuid.UUID,
+        doc: Document,
+        audit_action: Optional[str] = None,
+        actor_user_id: Optional[uuid.UUID] = None,
+    ) -> uuid.UUID:
+        doc.processing_version += 1
+        await self.doc_repo.update_status(doc.id, DocumentStatus.QUEUED.value)
+        job = await self.job_repo.enqueue_job(
+            workspace_id=workspace_id,
+            job_type=JobType.INGEST_DOCUMENT.value,
+            payload={"document_id": str(doc.id), "processing_version": doc.processing_version},
+            idempotency_key=f"ingest-{doc.id}-v{doc.processing_version}",
+        )
+        if audit_action:
+            await self.audit_repo.record_event(
+                workspace_id=workspace_id,
+                actor_user_id=actor_user_id,
+                action=audit_action,
+                target_type="document",
+                target_id=doc.id,
+                metadata={"filename": doc.filename, "processing_version": doc.processing_version},
+            )
+        return job.id
+
     async def retry_processing(self, workspace_id: uuid.UUID, document_id: uuid.UUID) -> uuid.UUID:
         doc = await self.doc_repo.get_by_id(workspace_id, document_id)
         if not doc:
@@ -371,15 +401,34 @@ class DocumentService:
                 detail="Only documents in FAILED status can be retried."
             )
 
-        doc.processing_version += 1
-        await self.doc_repo.update_status(doc.id, DocumentStatus.QUEUED.value)
-        job = await self.job_repo.enqueue_job(
-            workspace_id=workspace_id,
-            job_type=JobType.INGEST_DOCUMENT.value,
-            payload={"document_id": str(doc.id), "processing_version": doc.processing_version},
-            idempotency_key=f"ingest-{doc.id}-v{doc.processing_version}"
+        return await self._enqueue_reprocess_job(workspace_id, doc)
+
+    async def reindex_document(
+        self,
+        workspace_id: uuid.UUID,
+        document_id: uuid.UUID,
+        actor_user_id: Optional[uuid.UUID] = None,
+    ) -> uuid.UUID:
+        """Queues a fresh parse + embedding job for a READY or FAILED document whose raw binary is available."""
+        doc = await self.doc_repo.get_by_id(workspace_id, document_id)
+        if not doc:
+            raise EntityNotFoundException("Document", document_id)
+
+        if doc.status not in {DocumentStatus.READY.value, DocumentStatus.FAILED.value}:
+            raise DocMindException(
+                status_code=400,
+                code="INVALID_REINDEX_STATE",
+                title="Cannot Re-index",
+                detail=f"Documents in {doc.status} status cannot be re-indexed right now.",
+            )
+
+        await self._ensure_storage_object(doc)
+        return await self._enqueue_reprocess_job(
+            workspace_id,
+            doc,
+            audit_action="DOCUMENT_REINDEXED",
+            actor_user_id=actor_user_id,
         )
-        return job.id
 
     def _to_dto(
         self,

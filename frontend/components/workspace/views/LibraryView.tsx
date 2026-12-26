@@ -219,6 +219,19 @@ export function LibraryView() {
     }
   };
 
+  const reindex = async (doc: DocumentDTO) => {
+    setBusyId(doc.id);
+    try {
+      await ApiClient.reindexDocument(doc.id);
+      toast(`Queued fresh re-indexing for ${doc.filename}.`, 'info');
+      await refreshDocuments();
+    } catch (err) {
+      if (!handleApiError(err)) toast(err instanceof Error ? err.message : 'Could not re-index document.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const download = async (doc: DocumentDTO) => {
     setBusyId(doc.id);
     try {
@@ -524,6 +537,11 @@ export function LibraryView() {
                         {canUpload && (
                           <IconButton label={`Rename or tag ${d.filename}`} onClick={() => openEditMeta(d)}>
                             <Icon name="edit" />
+                          </IconButton>
+                        )}
+                        {d.status === 'READY' && canUpload && (
+                          <IconButton label={`Re-index ${d.filename}`} onClick={() => reindex(d)} disabled={busyId === d.id}>
+                            <Icon name="retry" />
                           </IconButton>
                         )}
                         {d.status === 'FAILED' && canUpload && (

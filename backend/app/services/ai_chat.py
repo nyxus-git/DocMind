@@ -9,6 +9,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 logger = logging.getLogger("docmind.services.ai_chat")
 
 
+_CITATION_BRACKET_RE = re.compile(r"\[(S\d+(?:\s*,\s*S\d+)*)\]")
+
+
+def _sanitize_citation_brackets(text: str, valid_labels: Set[str]) -> str:
+    """Filters citation brackets ([S1], [S1, S99]) so only retrieved evidence tags survive."""
+    def _replace(match: re.Match[str]) -> str:
+        tags = [t.strip() for t in match.group(1).split(",") if t.strip() in valid_labels]
+        return f"[{', '.join(tags)}]" if tags else ""
+
+    return _CITATION_BRACKET_RE.sub(_replace, text).strip()
+
+
+def _extract_cited_labels(text: str, valid_labels: Set[str]) -> List[str]:
+    """Extracts unique valid citation labels from sanitized text sorted numerically."""
+    found: Set[str] = set()
+    for match in _CITATION_BRACKET_RE.finditer(text):
+        for tag in match.group(1).split(","):
+            cleaned = tag.strip()
+            if cleaned in valid_labels:
+                found.add(cleaned)
+    return sorted(found, key=lambda lbl: int(lbl[1:]))
+
+
 def _language_instruction(response_language: Optional[str]) -> str:
     lang = (response_language or "auto").strip()
     if not lang or lang.lower() == "auto":
@@ -307,56 +330,55 @@ class ChatService:
         citations_to_persist = []
         suggested_followups = []
 
+        def _add_citation(source_id: str, claim_text: Optional[str] = None) -> None:
+            if source_id in source_label_map and source_id not in seen_chunk_labels:
+                seen_chunk_labels.add(source_id)
+                chunk, doc = source_label_map[source_id]
+                validated_citations.append(
+                    CitationDTO(
+                        citation_id=uuid.uuid4(),
+                        document_id=doc.id,
+                        filename=doc.filename,
+                        page_start=chunk.page_start,
+                        page_end=chunk.page_end,
+                        section=chunk.section_path,
+                        excerpt=chunk.content[:280] + "...",
+                        source_label=source_id,
+                        is_source_deleted=False,
+                    )
+                )
+                citations_to_persist.append(
+                    {
+                        "chunk_id": chunk.id,
+                        "document_id": doc.id,
+                        "source_label": source_id,
+                        "claim_text": claim_text,
+                        "filename": doc.filename,
+                        "page_start": chunk.page_start,
+                        "page_end": chunk.page_end,
+                        "section_path": chunk.section_path,
+                        "excerpt": chunk.content[:280],
+                    }
+                )
+
         if llm_result.parsed_json:
             parsed = llm_result.parsed_json
-            is_insufficient = parsed.get("insufficient_evidence", False)
+            is_insufficient = bool(parsed.get("insufficient_evidence", False))
             raw_answer = parsed.get("answer", "")
             raw_citations = parsed.get("citations", [])
             suggested_followups = parsed.get("suggested_followups", [])
 
-            seen_chunk_labels = set()
-            for cit in raw_citations:
-                raw_source_id = str(cit.get("source_id", ""))
-                matched_labels = re.findall(r"S\d+", raw_source_id)
-                for source_id in matched_labels:
-                    if source_id in source_label_map and source_id not in seen_chunk_labels:
-                        seen_chunk_labels.add(source_id)
-                        chunk, doc = source_label_map[source_id]
-                        citation_dto = CitationDTO(
-                            citation_id=uuid.uuid4(),
-                            document_id=doc.id,
-                            filename=doc.filename,
-                            page_start=chunk.page_start,
-                            page_end=chunk.page_end,
-                            section=chunk.section_path,
-                            excerpt=chunk.content[:280] + "...",
-                            source_label=source_id,
-                            is_source_deleted=False
-                        )
-                        validated_citations.append(citation_dto)
-                        citations_to_persist.append({
-                            "chunk_id": chunk.id,
-                            "document_id": doc.id,
-                            "source_label": source_id,
-                            "claim_text": cit.get("claim"),
-                            "filename": doc.filename,
-                            "page_start": chunk.page_start,
-                            "page_end": chunk.page_end,
-                            "section_path": chunk.section_path,
-                            "excerpt": chunk.content[:280]
-                        })
+            seen_chunk_labels: Set[str] = set()
+            if not is_insufficient:
+                for cit in raw_citations:
+                    raw_source_id = str(cit.get("source_id", ""))
+                    for source_id in re.findall(r"S\d+", raw_source_id):
+                        _add_citation(source_id, cit.get("claim"))
 
-            if is_insufficient:
-                validated_citations = []
-                citations_to_persist = []
-            elif raw_answer:
-                # Strip hallucinated citations not present in the verified evidence bundle (PRD Section 16)
-                def strip_invalid_tags(match: re.Match) -> str:
-                    tag = match.group(1)
-                    return match.group(0) if tag in valid_source_labels else ""
-
-                sanitized = re.sub(r"\[(S\d+)\]", strip_invalid_tags, raw_answer)
-                answer_text = sanitized.strip()
+                if raw_answer:
+                    answer_text = _sanitize_citation_brackets(raw_answer, valid_source_labels)
+                    for inline_label in _extract_cited_labels(answer_text, valid_source_labels):
+                        _add_citation(inline_label, None)
 
         # 12. Persist assistant message and citations
         asst_msg = await self.conv_repo.create_message(
@@ -594,15 +616,19 @@ class ChatService:
 
         latency_ms = int((_time.time() - start_time) * 1000)
 
-        # Strip hallucinated citation tags
-        def strip_invalid_tags(match: re.Match) -> str:
-            tag = match.group(1)
-            return match.group(0) if tag in valid_source_labels else ""
-        answer_text = re.sub(r"\[(S\d+)\]", strip_invalid_tags, full_text).strip()
+        # Strip hallucinated citation tags (handles single [S1] and grouped [S1, S99] tags)
+        answer_text = _sanitize_citation_brackets(full_text, valid_source_labels)
+
+        lower_ans = answer_text.lower()
+        is_insufficient = (
+            not answer_text
+            or "could not find enough information" in lower_ans
+            or "does not contain enough information" in lower_ans
+            or "insufficient evidence" in lower_ans
+        )
 
         # Build citations from the streamed answer in numerical order ([S1], [S2], ...)
-        raw_labels = set(re.findall(r"\[(S\d+)\]", answer_text))
-        cited_labels = sorted(raw_labels, key=lambda lbl: int(lbl[1:]))
+        cited_labels = [] if is_insufficient else _extract_cited_labels(answer_text, valid_source_labels)
         validated_citations = []
         citations_to_persist = []
         for source_id in cited_labels:
@@ -630,14 +656,6 @@ class ChatService:
                     "section_path": chunk.section_path,
                     "excerpt": chunk.content[:280],
                 })
-
-        lower_ans = answer_text.lower()
-        is_insufficient = (
-            not answer_text
-            or "could not find enough information" in lower_ans
-            or "does not contain enough information" in lower_ans
-            or "insufficient evidence" in lower_ans
-        )
         followups = (
             ["Try selecting more documents or broadening your question."]
             if is_insufficient

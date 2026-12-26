@@ -1,0 +1,10 @@
+[Unit]
+Description=DocMind Auto-Sync & Zero-Manual-Restart Deployment
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/var/www/docmind
+ExecStart=/bin/bash /var/www/docmind/infra/scripts/auto-sync.sh
+

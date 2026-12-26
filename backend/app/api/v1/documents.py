@@ -136,6 +136,26 @@ async def retry_document_processing(
     )
 
 
+@router.post("/{document_id}/reindex", response_model=UploadCompleteResponse, status_code=status.HTTP_202_ACCEPTED)
+async def reindex_document(
+    document_id: uuid.UUID,
+    ctx: WorkspaceContext = Depends(require_document_write_access),
+    db: AsyncSession = Depends(get_db)
+):
+    """Re-runs ingestion and vector embedding on an existing READY or FAILED document."""
+    doc_service = DocumentService(db)
+    job_id = await doc_service.reindex_document(
+        ctx.workspace.id,
+        document_id,
+        actor_user_id=ctx.user.id,
+    )
+    return UploadCompleteResponse(
+        document_id=document_id,
+        status="QUEUED",
+        job_id=job_id
+    )
+
+
 @router.post("/{document_id}/download-url", response_model=SignedDownloadResponse)
 async def get_document_download_url(
     document_id: uuid.UUID,

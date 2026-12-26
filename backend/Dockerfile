@@ -22,6 +22,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+ARG APP_GIT_SHA=dev
+ARG BUILD_TIMESTAMP=unknown
+ENV APP_GIT_SHA=${APP_GIT_SHA} \
+    BUILD_TIMESTAMP=${BUILD_TIMESTAMP}
+
 EXPOSE 8000
 
 # Default command starts FastAPI via Uvicorn; overridden in compose for worker

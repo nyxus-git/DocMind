@@ -1,0 +1,11 @@
+[Unit]
+Description=Run DocMind Auto-Sync every 2 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+Unit=docmind-autosync.service
+
+[Install]
+WantedBy=timers.target
+
